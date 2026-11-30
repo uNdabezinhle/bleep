@@ -183,22 +183,18 @@ class Session(private val relay: Relay) {
         return lastDetail
     }
 
-    fun signIn(email: String, password: String, recovery: String) {
+    fun signIn(email: String, password: String) {
         val account = relay.loginAccount(JSONObject(AccountRequests.login(email, password)))
         check(account.optBoolean("email_confirmed")) { "Confirm your email before opening the vault." }
         val fresh = account.optBoolean("setup_pending")
-        if (!fresh && account.isNull("mailbox_id")) error("This account has no active mailbox.")
-        val mailbox = account.optString("mailbox_id", "")
-        if (!fresh && recovery.isBlank()) error("Enter your recovery code to open this account on a new device.")
-        val seed = if (fresh && recovery.isBlank()) Crypto.freshRecoverySeed() else Crypto.parseRecovery(recovery)
+        if (!fresh) error("This account already has a mailbox. There is no recovery code, so this phone cannot open it.")
+        val seed = Crypto.freshRecoverySeed()
         id = Crypto.identityFromSeed("me", seed)
-        if (!fresh && id.mailboxId != mailbox) error("Recovery code does not match this account.")
         recoverySeed = Bytes.b64e(seed)
         accountEmail = email.trim().lowercase()
         freshPrekeys()
-        if (fresh) registerMailbox()
+        registerMailbox()
         enrollDevice(account.getString("account_token"))
-        if (!fresh) pullHistory()
     }
 
     private fun freshPrekeys() {

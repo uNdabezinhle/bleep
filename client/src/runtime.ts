@@ -8,7 +8,6 @@ import {
   chamberKey,
   historyKey,
   identityFromSeed,
-  parseRecovery,
   sign,
   type Identity,
 } from "./protocol/keys";
@@ -200,17 +199,12 @@ export class Runtime {
     return { ...account, email: account.email ?? identifier };
   }
 
-  async finishSignIn(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, recovery: string, pin: string): Promise<void> {
-    if (!account.mailbox_id) {
-      const seed = recovery.trim() ? parseRecovery(recovery) : freshRecoverySeed();
-      await this.enroll(identityFromSeed("me", seed), account.account_token, account.email, seed, pin, true);
-      return;
+  async finishSignIn(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, pin: string): Promise<void> {
+    if (account.mailbox_id) {
+      throw new Error("This account already has a mailbox. There is no recovery code, so this device cannot open it.");
     }
-    if (!recovery.trim()) throw new Error("Enter your recovery code to open this account on a new device.");
-    const seed = parseRecovery(recovery);
-    const id = identityFromSeed("me", seed);
-    if (id.mailboxId !== account.mailbox_id) throw new Error("Recovery code does not match this account.");
-    await this.enroll(id, account.account_token, account.email, seed, pin, false);
+    const seed = freshRecoverySeed();
+    await this.enroll(identityFromSeed("me", seed), account.account_token, account.email, seed, pin, true);
   }
 
   private async enroll(

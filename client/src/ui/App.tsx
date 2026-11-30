@@ -6,8 +6,7 @@ import { rt } from "./instance";
 import { disappearAction, disappearPhrase, muteAction, replySnippet } from "../chat/prefs";
 import { clockOfMinutes, minutesOfClock, tally } from "../special/features";
 import { unlockAlert } from "../special/alertSound";
-import { bleepCode, formatRecovery, formatShortId, freshRecoverySeed } from "../protocol/keys";
-import { b64d } from "../protocol/bytes";
+import { bleepCode, formatShortId, freshRecoverySeed } from "../protocol/keys";
 import { pairSafety } from "../session/session";
 import { navigate } from "../site/router";
 import { profileName } from "../store/vault";
@@ -392,7 +391,7 @@ export function App({ path = "/app" }: { path?: string }) {
 }
 
 const FEATURES: [string, string][] = [
-  ["A key on this device", "The key is made on this device. Email is the login. The recovery code never goes to the relay."],
+  ["A key on this device", "The key is made on this device. Email is the login. A new device cannot open an existing mailbox."],
   ["Sealed envelopes", "Transport mail expires. A sealed copy of history stays for this account until unlink. The relay has no transcript and no sender column."],
   ["Requests, not an open inbox", "A new Bleep code arrives as a request. You accept before a thread opens."],
   ["Safety numbers", "Compare them in person. A key change blocks sending until you mark it verified."],
@@ -445,10 +444,7 @@ function RegisterFlow({
   const [again, setAgain] = useState("");
   const [name, setName] = useState("");
   const [pin, setPin] = useState("");
-  const [recovery, setRecovery] = useState("");
   const [signInAccount, setSignInAccount] = useState<Awaited<ReturnType<typeof rt.authenticateSignIn>> | null>(null);
-  const [restoreVault, setRestoreVault] = useState(false);
-  const needsRestore = Boolean(signInAccount?.mailbox_id) && !restoreVault;
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
@@ -476,18 +472,22 @@ function RegisterFlow({
               if (mode === "reset") {
                 if (!resetToken) throw new Error("Missing reset link.");
                 await api.recoverComplete(resetToken, password);
-                setNotice("Password updated. Sign in with the recovery code to open history.");
+                setNotice("Password updated. The mailbox stays on the device that already holds it.");
                 setMode("signin");
                 return;
               }
               if (mode === "signin") {
                 if (hasVault) throw new Error("This browser profile already has a vault. Open Bleep, or use another ?p= profile.");
                 if (!signInAccount) {
-                  setSignInAccount(await rt.authenticateSignIn(email, password));
+                  const account = await rt.authenticateSignIn(email, password);
                   setPassword("");
+                  if (account.mailbox_id) {
+                    throw new Error("This account already has a mailbox. There is no recovery code, so this device cannot open it.");
+                  }
+                  setSignInAccount(account);
                   return;
                 }
-                await rt.finishSignIn(signInAccount, recovery, pin);
+                await rt.finishSignIn(signInAccount, pin);
                 onDone();
                 return;
               }
@@ -510,7 +510,7 @@ function RegisterFlow({
           }}
         >
           <div className="chip">ZA-JHB</div>
-          <h1>{needsRestore ? "Signed in" : signInAccount ? "Set up this device" : mode === "signin" ? "Sign in" : mode === "reset" ? "New password" : "Create an account"}</h1>
+          <h1>{signInAccount ? "Set up this device" : mode === "signin" ? "Sign in" : mode === "reset" ? "New password" : "Create an account"}</h1>
           {mode !== "reset" && !signInAccount && (
             <>
               <label htmlFor="account-identifier">{mode === "signin" ? "Email or username" : "Email"}</label>
@@ -530,29 +530,17 @@ function RegisterFlow({
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Lebo" />
             </>
           )}
-          {needsRestore && <p className="note">To use this account on this device, restore your existing vault.</p>}
-          {(mode === "create" || (signInAccount && !needsRestore)) && (
+          {(mode === "create" || signInAccount) && (
             <>
               <label>Bleep lock PIN</label>
               <input value={pin} onChange={(e) => setPin(e.target.value)} type="password" minLength={4} required />
             </>
           )}
-          {signInAccount?.mailbox_id && restoreVault && (
-            <>
-              <label>Recovery code</label>
-              <textarea aria-label="Recovery code" value={recovery} onChange={(e) => setRecovery(e.target.value)} rows={2} required />
-              <p className="note">The code opens the key and the sealed history. The password alone does not.</p>
-            </>
-          )}
-          {mode === "create" && <p className="note">Save your recovery code later from You → Account recovery.</p>}
+          {mode === "create" && <p className="note">The key stays on this device. There is no recovery code.</p>}
           {err && <p className="warn">{err}</p>}
           {notice && <p className="note">{notice}</p>}
-          {needsRestore ? (
-            <button type="button" className="primary" onClick={() => setRestoreVault(true)}>Restore existing chats</button>
-          ) : (
-            <button className="primary" disabled={busy}>{busy ? "Working…" : signInAccount ? "Open vault" : mode === "signin" ? "Sign in" : mode === "reset" ? "Update password" : "Create account"}</button>
-          )}
-          {signInAccount && <button type="button" className="ghost" disabled={busy} onClick={() => { setSignInAccount(null); setRestoreVault(false); setRecovery(""); setPin(""); setErr(""); }}>Back to sign in</button>}
+          <button className="primary" disabled={busy}>{busy ? "Working…" : signInAccount ? "Open vault" : mode === "signin" ? "Sign in" : mode === "reset" ? "Update password" : "Create account"}</button>
+          {signInAccount && <button type="button" className="ghost" disabled={busy} onClick={() => { setSignInAccount(null); setPin(""); setErr(""); }}>Back to sign in</button>}
           {mode === "create" && <button type="button" className="ghost" onClick={() => { setMode("signin"); accountPath("signin"); }}>Sign in</button>}
           {mode === "signin" && !signInAccount && <button type="button" className="ghost" disabled={busy} onClick={() => { setMode("create"); accountPath("create"); }}>Create an account</button>}
           {mode !== "reset" && !signInAccount && (
@@ -593,7 +581,7 @@ function Setup({ err }: { err: string }) {
           <div className="chip">JHB · ZA</div>
           <h1>Open Bleep</h1>
           <p className="lead">
-            Email is the login. A new device also needs the recovery code. The password alone does not open the key.{" "}
+            The key is made on this device. A new sign-in cannot open a mailbox that already exists.{" "}
             <a href="/hashes.html">Download Android APK</a>
           </p>
           {err && <p className="warn">{err}</p>}
@@ -1578,7 +1566,6 @@ function SettingsPane({ slide, onSlide, onErased }: { slide: number; onSlide: (i
             </>
           )}
           <AccountPin />
-          {slide === 1 && <RecoveryCode />}
         </section>
         <section>
           <div>
@@ -1686,7 +1673,7 @@ function SettingsPane({ slide, onSlide, onErased }: { slide: number; onSlide: (i
           <h3>Honesty</h3>
           <p className="note">
             We do not claim screenshot-proof, military-grade, or above-the-law.
-            A compelled operator of this relay yields sealed blobs, the account email, published handles, and the sealed history ciphertext. Reading history still takes the recovery code or a device that already has the key.
+            A compelled operator of this relay yields sealed blobs, the account email, published handles, and the sealed history ciphertext. Reading history still takes the key on a device that already holds it.
           </p>
           <Features />
         </section>
@@ -1771,7 +1758,7 @@ function AccountPassword() {
   return (
     <section>
       <h3>Password</h3>
-      <p className="note">This changes the login. It does not change the recovery code, and it does not open messages.</p>
+      <p className="note">This changes the login. It does not open messages.</p>
       <input type="password" placeholder="Current password" value={current} onChange={(e) => setCurrent(e.target.value)} />
       <input type="password" placeholder="New password" value={next} onChange={(e) => setNext(e.target.value)} />
       <button
@@ -1794,53 +1781,6 @@ function AccountPassword() {
       </button>
       {note && <p className="note">{note}</p>}
       {err && <p className="warn">{err}</p>}
-    </section>
-  );
-}
-
-function RecoveryCode() {
-  const [pin, setPin] = useState("");
-  const [code, setCode] = useState("");
-  const [err, setErr] = useState("");
-  const attempt = useRef(0);
-  useEffect(() => {
-    const hide = () => {
-      if (document.hidden) {
-        attempt.current++;
-        setCode("");
-        setPin("");
-      }
-    };
-    document.addEventListener("visibilitychange", hide);
-    return () => {
-      attempt.current++;
-      document.removeEventListener("visibilitychange", hide);
-    };
-  }, []);
-  return (
-    <section>
-      <h3>Account recovery</h3>
-      {rt.snap?.settings.recoverySeed ? (
-        <form onSubmit={async (event) => {
-          event.preventDefault();
-          const request = ++attempt.current;
-          setErr("");
-          setCode("");
-          setPin("");
-          try {
-            await rt.vault.verifyPin(pin);
-            const seed = rt.snap?.settings.recoverySeed;
-            if (request === attempt.current && seed && !rt.locked && !document.hidden) setCode(formatRecovery(b64d(seed)));
-          } catch {
-            if (request === attempt.current) setErr("Could not verify your vault PIN.");
-          }
-        }}>
-          <label>Vault PIN <input type="password" autoComplete="off" value={pin} onChange={(event) => setPin(event.target.value)} required /></label>
-          <button className="ghost">Show recovery code</button>
-          {err && <p role="alert">{err}</p>}
-          {code && <div><div className="code">{code}</div><button type="button" className="ghost" onClick={() => setCode("")}>Hide recovery code</button></div>}
-        </form>
-      ) : <p className="note">Use an enrolled device that holds your recovery code.</p>}
     </section>
   );
 }

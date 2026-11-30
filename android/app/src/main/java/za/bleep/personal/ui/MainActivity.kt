@@ -264,7 +264,6 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
     var again by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
-    var recovery by remember { mutableStateOf("") }
     var resetToken by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("http://10.0.2.2:8090") }
     var err by remember { mutableStateOf(errIn) }
@@ -303,7 +302,7 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             color = TextC,
             fontSize = 26.sp,
         )
-        Text("The key is made on this phone. Save your recovery code later from You → Account recovery.", color = Mute)
+        Text("The key is made on this phone. There is no recovery code. A new sign-in cannot open a mailbox that already exists.", color = Mute)
         if (mode != "reset") {
             Row {
                 TextButton(onClick = { mode = "signin" }) {
@@ -321,10 +320,6 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             Field("Display name", name) { name = it }
         }
         if (mode != "reset") Field("Bleep lock PIN", pin, password = true) { pin = it }
-        if (mode == "signin") {
-            Field("Recovery code", recovery) { recovery = it }
-            Text("The code opens the key and the sealed history. The password alone does not.", color = Mute, fontSize = 13.sp)
-        }
         if (mode == "reset") Field("Reset token from the mail link", resetToken) { resetToken = it }
         Field("This box's URL", url) { url = it }
         if (err.isNotEmpty()) Text(err, color = Bad)
@@ -355,15 +350,15 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
                     withContext(Dispatchers.IO) {
                         when (mode) {
                             "reset" -> session.completeReset(resetToken, password)
-                            "signin" -> session.signIn(email, password, recovery)
+                            "signin" -> session.signIn(email, password)
                             else -> session.signUp(email, password, name, Crypto.freshRecoverySeed())
                         }
                     }
                     if (mode == "reset") {
-                        notice = "Password updated. Sign in with the recovery code to open history."
+                        notice = "Password updated. The mailbox stays on the phone that already holds it."
                         mode = "signin"
                     } else if (mode == "create" && !session.ready) {
-                        notice = session.lastDetail.ifBlank { "Check the inbox to confirm this address. The link does not contain the recovery code." }
+                        notice = session.lastDetail.ifBlank { "Check the inbox to confirm this address." }
                         mode = "signin"
                     } else {
                         if (session.lastDetail.isNotBlank()) notice = session.lastDetail
@@ -550,7 +545,6 @@ fun MePane(session: Session, bump: () -> Unit, onPin: (String) -> Unit, onErased
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(session.id.displayName, color = TextC, fontSize = 22.sp)
-        RecoveryCodePane(session)
         JpegFace(session.avatarB64, 96)
         Text("This photo is sealed to people you accepted. There is no public photo.", color = Mute, fontSize = 12.sp)
         TextButton(onClick = { photo.launch("image/*") }) { Text("Choose profile photo", color = Amber) }
@@ -649,7 +643,7 @@ fun MePane(session: Session, bump: () -> Unit, onPin: (String) -> Unit, onErased
                 scope.launch {
                     try {
                         withContext(Dispatchers.IO) { session.changePassword(currentPass, nextPass) }
-                        note = "Password updated. The recovery code is unchanged."
+                        note = "Password updated."
                     } catch (e: Exception) {
                         note = if (e.message?.contains("Email or password") == true) "Email or password is wrong." else (e.message ?: "password failed")
                     }
@@ -1674,7 +1668,7 @@ fun GuardianReport(session: Session, bump: () -> Unit, onMe: () -> Unit, onChats
                 if (!devicesLoaded && !deviceErr) Text("Loading device rows.", color = Mute, fontSize = 12.sp)
                 if (devicesLoaded && rows.length() == 0 && !deviceErr) Text("No device rows loaded.", color = Mute, fontSize = 12.sp)
                 if (deviceErr) Text("Device list did not load.", color = Bad)
-                Text("To see your recovery code, open Account recovery in You.", color = Mute, fontSize = 12.sp)
+                Text("A new sign-in cannot open a mailbox that already exists.", color = Mute, fontSize = 12.sp)
             }
             3 -> {
                 counts.forEach { (label, n) -> Text("$n  $label", color = TextC) }
@@ -1691,7 +1685,7 @@ fun GuardianReport(session: Session, bump: () -> Unit, onMe: () -> Unit, onChats
                     else "No chamber PIN is in memory. A chamber PIN is only kept in memory while that chamber is open.",
                     color = TextC,
                 )
-                Text("Opening Bleep does not open a chamber. The chamber blob uses the chamber PIN, separate from the account recovery key.", color = TextC)
+                Text("Opening Bleep does not open a chamber. The chamber blob uses the chamber PIN.", color = TextC)
                 Text("Main history does not hold chamber text.", color = TextC)
             }
             else -> {
@@ -1730,7 +1724,7 @@ fun GuardianReport(session: Session, bump: () -> Unit, onMe: () -> Unit, onChats
                 Text("What this page does not show", color = TextC, fontSize = 16.sp)
                 Text("No behaviour score, no activity feed, and no risky contacts.", color = TextC)
                 Text("No email search, no display-name search, and no recommendation list.", color = TextC)
-                Text("No copy of the recovery seed, device credential, or chamber PIN.", color = TextC)
+                Text("No copy of the device key, device credential, or chamber PIN.", color = TextC)
             }
         }
     }
@@ -1975,54 +1969,6 @@ private fun ActionIcon(label: String, pathData: String, color: Color) {
         scale(size.width / 24f, size.height / 24f, pivot = androidx.compose.ui.geometry.Offset.Zero) {
             drawPath(path, color, style = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
-    }
-}
-
-@Composable
-private fun RecoveryCodePane(session: Session) {
-    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as BleepApp
-    val life = androidx.compose.ui.platform.LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
-    var pin by remember { mutableStateOf("") }
-    var code by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf("") }
-    var attempt by remember { mutableStateOf(0) }
-    DisposableEffect(life) {
-        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
-                attempt++
-                pin = ""
-                code = ""
-            }
-        }
-        life.lifecycle.addObserver(observer)
-        onDispose { life.lifecycle.removeObserver(observer) }
-    }
-    Text("Account recovery", color = TextC, fontSize = 18.sp)
-    if (session.recoverySeed.isNullOrBlank()) {
-        Text("Use an enrolled device that holds your recovery code.", color = Mute)
-        return
-    }
-    Field("Vault PIN", pin, password = true) { pin = it }
-    TextButton(enabled = pin.isNotEmpty(), onClick = {
-        val enteredPin = pin
-        val request = ++attempt
-        pin = ""
-        code = ""
-        error = ""
-        scope.launch {
-            val verified = withContext(Dispatchers.IO) {
-                runCatching { app.vault.load(enteredPin) }.isSuccess
-            }
-            if (request != attempt) return@launch
-            if (!verified) error = "Could not verify your vault PIN."
-            else session.recoverySeed?.let { code = Crypto.formatRecovery(Bytes.b64d(it)) }
-        }
-    }) { Text("Show recovery code", color = Amber) }
-    if (error.isNotBlank()) Text(error, color = Bad)
-    if (code.isNotBlank()) {
-        Text(code, color = TextC, fontFamily = FontFamily.Monospace)
-        TextButton(onClick = { code = "" }) { Text("Hide recovery code", color = Amber) }
     }
 }
 

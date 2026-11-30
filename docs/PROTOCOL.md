@@ -17,7 +17,7 @@ or “audited” until that review exists.
 | Group v1 | signed membership on clients; pairwise sealed fan-out | residual T7 group leak |
 | Store wrap | PIN → PBKDF2-SHA-256 → AES-256-GCM | Web Crypto |
 | Account password | Argon2id verifier | relay: `argon2-cffi` |
-| History blob | ChaCha20-Poly1305 under HKDF(recovery seed) | same AEAD as envelopes |
+| History blob | ChaCha20-Poly1305 under HKDF(device seed) | same AEAD as envelopes |
 | Relay bodies | none | relays never see inner plaintext |
 
 ## Identity
@@ -27,7 +27,8 @@ an email and a password. The password opens the account. It does not open
 messages. There is no phone number and no OTP.
 
 For an account, the mailbox id and both private keys come from a 16-byte
-recovery seed shown once on the device. The relay never receives that seed.
+device seed made on first setup. The client does not show that seed, and there
+is no recovery code to type on another device. The relay never receives it.
 
 - Ed25519 seed = HKDF-SHA-256(seed, salt=`bleep-ed`, info=`ed25519`, 32)
 - X25519 seed = HKDF-SHA-256(seed, salt=`bleep-x`, info=`x25519`, 32)
@@ -66,7 +67,7 @@ A missed call is a thread row whose text is `Missed call`.
 
 The relay stores the normalized email, an Argon2id verifier, one mailbox id,
 and devices (id, label, SHA-256 credential hash, hour-band, revoked,
-erase_requested). It does not store a private key, the recovery code, or a
+erase_requested). It does not store a private key or a
 plaintext vault.
 
 Mailbox tokens: a legacy box is `{mailbox}.{exp}.{mac}`. An account-linked box
@@ -91,7 +92,7 @@ advanced dump is pushed immediately. A second stale generation stops the
 send. Each client also keeps a pocket the other must round-trip unchanged:
 `web` holds that client's settings, `android` holds the Android prekey
 snapshot. Older `web` and `android` blobs still decrypt. Private keys, the
-recovery seed, and device credentials stay out of the blob. Leaving a group
+device seed, and device credentials stay out of the blob. Leaving a group
 is a sealed `ctrl` op `leave-group` to the current members. The relay still
 cannot read the group.
 
@@ -99,8 +100,7 @@ Attachment bytes are separate rows at `PUT/GET /v1/history/files/{id}`
 (nonce, ciphertext, size, mime, name), same history key, same size cap as an
 envelope. A Chamber is not in the main blob. While unlocked, the client uploads
 one sealed extra at `PUT /v1/history/extras/{id}`. That key is
-HKDF(PIN, salt=chamber id, info=`bleep-chamber-v1`), not the account recovery
-key. Opening Bleep does not open the Chamber.
+HKDF(PIN, salt=chamber id, info=`bleep-chamber-v1`). Opening Bleep does not open the Chamber.
 
 `POST /v1/accounts/devices/{id}/erase` marks that device. It does not unlink
 the mailbox. `POST /v1/accounts/close` checks the password, deletes the
@@ -110,7 +110,7 @@ is not stored as a reason and is not logged.
 
 When SMTP is set, signup still creates the account and mails a single-use
 confirm link (hashed, 30 minutes). A device cannot be added until that link is
-opened. The link does not contain the recovery code. When SMTP is not set,
+opened. The link does not contain a device key. When SMTP is not set,
 signup still works and the response says the address was not confirmed because
 reset mail is not configured.
 
@@ -141,7 +141,7 @@ on the client after the first message that uses them opens. The relay pops
 an one-time prekey with a single `DELETE … RETURNING`.
 
 Password reset stores a single-use token hash for 30 minutes and replaces the
-verifier only. The mail does not contain the recovery code. A known email and
+verifier only. The mail does not contain a device key. A known email and
 an unknown email get the same sentence. Until SMTP is set, the response says
 reset mail is not configured.
 
@@ -189,9 +189,9 @@ See `GET /v1/ops/holdings/{mailbox_id}` (ops token) and BLEEP-SDLC-008. Typical
 yield: mailbox created band, last connect hour-band, whether a handle was
 published, envelope count still inside TTL, the account email when the mailbox
 is linked, the sealed history size, and counts of sealed file rows and extra
-blobs. Never plaintext, never the recovery code, never a recipient×sender edge
+blobs. Never plaintext, never the device seed, never a recipient×sender edge
 list, never Guardian hits, never a Chamber flag. Reading history still takes
-the recovery code or a device that already has the key. Reading a Chamber extra
+a device that already has the key. Reading a Chamber extra
 takes the Chamber PIN.
 
 ## Region

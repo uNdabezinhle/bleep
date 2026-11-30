@@ -1,6 +1,6 @@
 """Account login, devices, sealed history, and the handle directory.
 
-The identity private key and the recovery code are not accepted here.
+The identity private key is not accepted here.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ SAME_LOGIN = "Email or password is wrong."
 RESET_COPY = "If that inbox is ours, a link is on its way."
 RESET_OFF = "Password reset mail is not configured on this box."
 CONFIRM_OFF = "This address was not confirmed because reset mail is not configured on this box."
-CONFIRM_SENT = "Check the inbox to confirm this address. The link does not contain the recovery code."
+CONFIRM_SENT = "Check the inbox to confirm this address."
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 
 
@@ -140,7 +140,7 @@ def _send_link(email: str, subject: str, link: str) -> None:
     msg["Subject"] = subject
     msg.set_content(
         f"{link}\n\n"
-        "This link expires in 30 minutes. It does not contain your recovery code.\n"
+        "This link expires in 30 minutes.\n"
     )
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
         smtp.starttls()

@@ -141,7 +141,7 @@ export function GuardianReport({
             {devicesLoaded && rows.length === 0 && !deviceErr && <p className="note">No device rows loaded.</p>}
             {deviceErr && <p className="warn">Device list did not load.</p>}
           </div>
-          <p className="note">To see your recovery code, open Account recovery in You.</p>
+          <p className="note">A new sign-in cannot open a mailbox that already exists.</p>
         </section>
         <section>
           <CountTiles rows={counts} />
@@ -155,7 +155,7 @@ export function GuardianReport({
               : `${lockedCount} locked. ${openChambers.length} unlocked.`}
           </p>
           <p>{pinInMemory ? "A chamber PIN is only in memory while it is open." : "No chamber PIN is in memory. A chamber PIN is only kept in memory while that chamber is open."}</p>
-          <p>Opening Bleep does not open a chamber. The chamber blob uses the chamber PIN, separate from the account recovery key.</p>
+          <p>Opening Bleep does not open a chamber. The chamber blob uses the chamber PIN.</p>
           <p>Main history does not hold chamber text.</p>
         </section>
         <section>
@@ -183,7 +183,7 @@ export function GuardianReport({
           <h3>What this page does not show</h3>
           <p>No behaviour score, no activity feed, and no risky contacts.</p>
           <p>No email search, no display-name search, and no recommendation list.</p>
-          <p>No copy of the recovery seed, device credential, or chamber PIN.</p>
+          <p>No copy of the device key, device credential, or chamber PIN.</p>
         </section>
       </SlideTabs>
     </div>
