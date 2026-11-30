@@ -65,7 +65,7 @@ function Home() {
       <section className="points">
         <article>
           <h2>A key on the device</h2>
-          <p>The key is made on this device. Email is the account login. The recovery code never goes to the relay. The browser build is an invite client, not the Play Store app.</p>
+          <p>The key is made on this device. Email is the account login. A new device cannot open an existing mailbox. The browser build is an invite client, not the Play Store app.</p>
         </article>
         <article>
           <h2>A request, then a thread</h2>
@@ -101,13 +101,13 @@ function About() {
 
 function Faq() {
   const items = [
-    ["Do I need a phone number?", "No. Signup uses an email and a password. The key is still made on the device. The recovery code is not sent to the relay."],
+    ["Do I need a phone number?", "No. Signup uses an email and a password. The key is still made on the device."],
     ["Can a stranger message me?", "They can send a request if they have your code. A thread opens after you accept."],
     ["Is the download the Play Store app?", "No. The file on the hash page is a debug-signed APK for this box, with its SHA-256 beside it. It is not a Play release and it is not an audit."],
     ["Can people screenshot a chat?", "The Android app blocks the system screenshot and screen recording while it is open. A photograph of the screen still works. The browser cannot stop a screenshot. View-once and Chambers say the same."],
     ["Does mail arrive if Bleep is closed?", "A browser can show a notice that says Bleep, with no message and no sender, after you turn notices on and this box has a push key. The Android app can keep listening while it is in the background. A force-stop ends that. Opening Bleep still collects the sealed mail."],
     ["Where does a message live?", "On the devices in the conversation, and in a sealed history blob for the account until unlink. The relay cannot read that blob. Transport envelopes expire."],
-    ["Does a second device show the same chats?", "A browser and a phone that use the same recovery code share the same direct chats and groups. Chamber text stays out of that shared history. A second device does not delete mail it cannot open. The device that can open it keeps the copy, then shared history shows the chat."],
+    ["Does a second device show the same chats?", "A new sign-in cannot open an existing mailbox. Devices that already hold the mailbox keep sharing direct chats and groups. Chamber text stays out of that shared history."],
     ["What is a Chamber?", "A separate ID, its own PIN, and a burn date. Unlocking Bleep does not unlock a Chamber."],
     ["Is there an iPhone app?", "No. There is no iOS build. Apple signing would need a Mac, and this tree does not have one."],
   ];

@@ -288,7 +288,8 @@ def test_confirm_gates_a_second_device(monkeypatch):
             body = made.json()
             assert body["email_confirmed"] is False
             assert body["mail"] == "sent"
-            assert "recovery" not in body["detail"].lower() or "does not contain" in body["detail"]
+            assert body["detail"] == "Check the inbox to confirm this address."
+            assert "recovery" not in body["detail"].lower()
             assert sent and "confirm=" in sent[0]
             token = sent[0].split("confirm=", 1)[1]
             assert "password1" not in token
