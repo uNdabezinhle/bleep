@@ -6,7 +6,10 @@
 
 bleep.de5.net, www.bleep.de5.net {
 	encode gzip
-	reverse_proxy web:80
+	reverse_proxy web:80 {
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
 	tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem
 }
 
@@ -17,13 +20,19 @@ http://13.60.23.191 {
 
 13.60.23.191.sslip.io {
 	encode gzip
-	reverse_proxy web:80
+	reverse_proxy web:80 {
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
 }
 
 # Public cert for the IP, so https://13.60.23.191 is not a broken handshake.
 13.60.23.191 {
 	encode gzip
-	reverse_proxy web:80
+	reverse_proxy web:80 {
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
 	tls {
 		issuer acme {
 			profile shortlived

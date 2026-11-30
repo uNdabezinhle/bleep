@@ -58,9 +58,56 @@ def require_region(x_bleep_region: str | None = Header(default=None, alias="X-Bl
     return x_bleep_region
 
 
+def trusted_proxies() -> set[str]:
+    raw = settings.bleep_trusted_proxies.strip()
+    if not raw:
+        return set()
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
 def client_ip(request: Request) -> str:
-    # Coarse, in-memory rate limiting only. Not persisted.
-    return request.client.host if request.client else "0.0.0.0"
+    """Peer address, or the rightmost untrusted X-Forwarded-For hop when the peer is a trusted proxy.
+
+    Coarse, in-memory rate limiting only. Not persisted. A direct client cannot
+    pick their bucket by sending the header: the header is read only from a
+    proxy in BLEEP_TRUSTED_PROXIES, and hops that are themselves proxies are skipped.
+    """
+    peer = request.client.host if request.client else ""
+    trusted = trusted_proxies()
+    if peer and peer in trusted:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        for hop in reversed(hops):
+            if hop not in trusted:
+                return hop
+    return peer or "0.0.0.0"
+
+
+_CURSOR_ID = re.compile(r"^[0-9a-f]{8,64}$")
+
+
+def encode_mail_cursor(envelope_id: str) -> str:
+    return envelope_id
+
+
+def decode_mail_cursor(cursor: str) -> str | None:
+    if cursor and _CURSOR_ID.fullmatch(cursor):
+        return cursor
+    return None
+
+
+def identity_fields(box) -> dict:
+    """Public identity material a client can check. ML-KEM is omitted unless its signature is stored."""
+    from .b64 import b64e
+
+    kem = box.mlkem_pub if box.mlkem_pub and box.mlkem_sig else None
+    return {
+        "identity_ed25519_b64": b64e(box.identity_ed25519),
+        "identity_x25519_b64": b64e(box.identity_x25519),
+        "registration_sig_b64": b64e(box.registration_sig) if box.registration_sig else None,
+        "identity_mlkem_b64": b64e(kem) if kem else None,
+        "mlkem_sig_b64": b64e(box.mlkem_sig) if kem else None,
+    }
 
 
 def valid_mailbox_id(value: str) -> str:

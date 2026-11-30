@@ -1,0 +1,53 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Relay tests
+        working-directory: relay
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pytest -q
+
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Web tests and build
+        working-directory: client
+        run: |
+          npm install
+          npm test
+          npm run build
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Android unit tests
+        working-directory: android
+        run: |
+          # The hosted image already has the SDK. setup-android@v3 asks sdkmanager
+          # for the removed "tools" package and fails before Gradle starts.
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            export ANDROID_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+            echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          fi
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest --no-daemon

@@ -94,7 +94,7 @@ async function readMedia(file: File, maxEdge: number): Promise<FileBits> {
     return { name: "photo.jpg", mime: "image/jpeg", bytes: new Uint8Array(await blob.arrayBuffer()) };
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
-  if (bytes.byteLength > 3_000_000) throw new Error("Keep files under 3 MB.");
+  if (bytes.byteLength > 512 * 1024) throw new Error("Keep files under 512 KB.");
   return { name: file.name || "file", mime: file.type || "application/octet-stream", bytes };
 }
 
@@ -105,13 +105,6 @@ function Receipt({ status }: { status?: Message["status"] }) {
   if (status === "queued") return <span className="tick" role="img" aria-label="Queued"><Icon d={ICON.clock} /></span>;
   if (status === "failed") return <span className="tick bad" role="img" aria-label="Not sent"><Icon d={ICON.alert} /></span>;
   return null;
-}
-
-function presenceLine(row: { online: boolean; lastSeen: string | null } | undefined): string {
-  if (!row) return "";
-  if (row.online) return "Online · ";
-  if (!row.lastSeen) return "";
-  return `Last seen ${new Date(row.lastSeen).toLocaleString()} · `;
 }
 
 export function App({ path = "/app" }: { path?: string }) {
@@ -768,7 +761,6 @@ function ThreadView({
           <h2>{thread.title}</h2>
           <div className="sub">
             {peer ? (peer.verified ? "verified · " : "unverified · ") : ""}
-            {peer && thread.kind === "dm" ? presenceLine(rt.presence[peer.mailboxId]) : ""}
             {thread.peerTypingUntil && thread.peerTypingUntil > Date.now() ? "typing · " : ""}
             {disappearPhrase(thread.disappearingSec)}
             {peer?.nickname ? ` · ${peer.displayName}` : ""}

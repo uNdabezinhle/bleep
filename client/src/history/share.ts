@@ -49,6 +49,26 @@ export function keptKey(remote: string | undefined, local: string | undefined): 
   return local || "";
 }
 
+function usableMlkem(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const bytes = b64d(raw);
+    return bytes.length === 1184 ? raw : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function keptMlkem(remote: string | undefined, local: string | undefined): string | undefined {
+  return usableMlkem(remote) || usableMlkem(local);
+}
+
+export function mlkemChanged(local: string | undefined, remote: string | undefined): boolean {
+  const next = usableMlkem(remote);
+  const prev = usableMlkem(local);
+  return Boolean(prev && next && prev !== next);
+}
+
 export function peerKeyReady(peer: Peer): boolean {
   return usableKey(peer.edPk) && usableKey(peer.xPk);
 }

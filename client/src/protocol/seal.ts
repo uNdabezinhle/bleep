@@ -24,6 +24,9 @@ export type InnerMessage = {
   ts: number;
   sig: string;
   pq?: string;
+  /** Sender ML-KEM public key, present on the first sealed message when they have one. */
+  ikem?: string;
+  ikem_sig?: string;
 };
 
 export function sealOuter(destXPk: Uint8Array, inner: Uint8Array): Uint8Array {

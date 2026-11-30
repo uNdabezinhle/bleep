@@ -6,6 +6,8 @@ export type Peer = {
   mailboxId: string;
   edPk: string;
   xPk: string;
+  /** Verified ML-KEM-768 public key, base64url. Absent when the contact has none. */
+  mlkemPk?: string;
   displayName: string;
   handle?: string;
   nickname?: string;

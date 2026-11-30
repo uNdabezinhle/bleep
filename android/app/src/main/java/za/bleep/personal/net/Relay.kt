@@ -67,9 +67,18 @@ class Relay(var base: String = "http://10.0.2.2:8090") {
     fun channelPosts(token: String, id: String): JSONObject = req("GET", "/v1/channels/$id/posts", token = token)
     fun postChannel(token: String, id: String, text: String, name: String): JSONObject =
         req("POST", "/v1/channels/$id/posts", JSONObject().put("text", text).put("name", name), token)
-    fun fetch(token: String): JSONArray {
-        val r = req("GET", "/v1/mail", token = token, extra = mapOf("X-Bleep-Retain" to "1"))
-        return r.optJSONArray("items") ?: JSONArray()
+    fun fetch(token: String, cursor: String? = null): JSONObject {
+        val path = if (cursor.isNullOrBlank()) "/v1/mail" else "/v1/mail?cursor=" + java.net.URLEncoder.encode(cursor, "UTF-8")
+        val b = Request.Builder().url(base.trimEnd('/') + path).get()
+        headers(token).forEach { (k, v) -> b.addHeader(k, v) }
+        b.addHeader("X-Bleep-Retain", "1")
+        http.newCall(b.build()).execute().use { res ->
+            val text = res.body?.string().orEmpty()
+            if (res.code == 421) throw RegionMismatch(REGION)
+            if (!res.isSuccessful) error("${res.code} $text")
+            val items = if (text.trimStart().startsWith("[")) JSONArray(text) else JSONArray()
+            return JSONObject().put("items", items).put("next", res.header("X-Bleep-Next-Cursor") ?: "")
+        }
     }
 
     fun ack(token: String, ids: JSONArray) {

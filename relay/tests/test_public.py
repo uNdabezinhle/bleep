@@ -1,7 +1,7 @@
 from tests.test_relay import HDR, client, register
 
 
-def test_channel_is_plaintext_and_presence_is_exact():
+def test_channel_is_plaintext_and_presence_is_not_an_oracle():
     with client() as c:
         a = register(c)
         b = register(c)
@@ -19,6 +19,6 @@ def test_channel_is_plaintext_and_presence_is_exact():
         c.get("/v1/mail", headers=auth)
         seen = c.get(f"/v1/presence?mailbox_id={a['mailbox_id']}", headers=other)
         assert seen.status_code == 200, seen.text
-        row = seen.json()["items"][0]
-        assert row["online"] is True
-        assert row["last_seen"]
+        assert seen.json() == {"items": []}
+        anon = c.get(f"/v1/presence?mailbox_id={a['mailbox_id']}", headers=HDR)
+        assert anon.status_code == 401

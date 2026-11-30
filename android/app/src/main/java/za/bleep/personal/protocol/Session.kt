@@ -20,6 +20,7 @@ data class Peer(
     var mutedUntil: Long? = null,
     var avatarId: String? = null,
     var avatarB64: String? = null,
+    var mlkemPk: ByteArray? = null,
 )
 
 data class GroupMember(val mailboxId: String, val edPk: String, val role: String)
@@ -116,7 +117,6 @@ class Session(private val relay: Relay) {
     val ratchets = mutableMapOf<String, RatchetState>()
     val ephPk = mutableMapOf<String, ByteArray>()
     val pendingPq = mutableMapOf<String, ByteArray>()
-    val presence = mutableMapOf<String, Pair<Boolean, String?>>()
     val pendingPk = mutableSetOf<String>()
     val pendingOpk = mutableMapOf<String, Int>()
     val threads = mutableMapOf<String, MutableList<ChatMsg>>()
@@ -268,7 +268,8 @@ class Session(private val relay: Relay) {
                     .put("nickname", p.nickname ?: JSONObject.NULL)
                     .put("mutedUntil", p.mutedUntil ?: JSONObject.NULL)
                     .put("avatarId", p.avatarId ?: JSONObject.NULL)
-                    .put("avatarB64", p.avatarB64 ?: JSONObject.NULL),
+                    .put("avatarB64", p.avatarB64 ?: JSONObject.NULL)
+                    .put("mlkemPk", p.mlkemPk?.let { Bytes.b64e(it) } ?: JSONObject.NULL),
             )
         }
         val threadsJ = JSONObject()
@@ -415,6 +416,7 @@ class Session(private val relay: Relay) {
                 if (o.isNull("mutedUntil")) null else o.optLong("mutedUntil"),
                 if (o.isNull("avatarId")) null else o.optString("avatarId"),
                 if (o.isNull("avatarB64")) null else o.optString("avatarB64").ifBlank { null },
+                mlkemFrom(o),
             )
             if (o.optBoolean("blocked")) blocked += k
         }
@@ -645,9 +647,7 @@ class Session(private val relay: Relay) {
         if (blocked.contains(mid)) error("That person is blocked.")
         val handle = row.optString("handle")
         val label = if (handle.isNotEmpty()) "@$handle" else "No handle"
-        val p = Peer(mid, Bytes.b64d(row.getString("identity_ed25519_b64")), Bytes.b64d(row.getString("identity_x25519_b64")), label)
-        peers[mid] = p
-        return p
+        return addChecked(row, label)
     }
 
     fun addByHandle(raw: String): Peer {
@@ -662,7 +662,7 @@ class Session(private val relay: Relay) {
         val mid = row.getString("mailbox_id")
         if (mid == id.mailboxId) error("That is this account.")
         if (blocked.contains(mid)) error("That person is blocked.")
-        return addFromDirectory(row.optString("handle", named), mid, row.getString("identity_ed25519_b64"), row.getString("identity_x25519_b64"))
+        return addChecked(row, if (row.optString("handle").isNotEmpty()) "@${row.optString("handle")}" else "@$named")
     }
 
     fun sendText(peer: Peer, text: String, replyTo: String? = null, replyText: String? = null, viewOnce: Boolean = false) {
@@ -840,7 +840,7 @@ class Session(private val relay: Relay) {
         flushLater()
         liftShortIds()
         flushOutbox()
-        val items = relay.fetch(token)
+        val items = pullMail()
         val ack = org.json.JSONArray()
         for (i in 0 until items.length()) {
             val row = items.getJSONObject(i)
@@ -858,12 +858,18 @@ class Session(private val relay: Relay) {
         }
         if (ack.length() > 0) {
             try {
-                relay.ack(token, ack)
+                var start = 0
+                while (start < ack.length()) {
+                    val batch = org.json.JSONArray()
+                    val end = minOf(start + 50, ack.length())
+                    for (i in start until end) batch.put(ack.getString(i))
+                    relay.ack(token, batch)
+                    start = end
+                }
                 for (i in 0 until ack.length()) openedIds.remove(ack.getString(i))
             } catch (_: Exception) { }
         }
         sweep()
-        refreshPresence()
         if (sessionDirty) {
             sessionDirty = false
             try {
@@ -904,17 +910,18 @@ class Session(private val relay: Relay) {
         lastIngest++
     }
 
-    private fun refreshPresence() {
-        if (!ready) return
-        val ids = peers.values.filter { it.accepted }.map { it.mailboxId }.take(30)
-        if (ids.isEmpty()) return
-        try {
-            val rows = relay.presence(token, ids).optJSONArray("items") ?: return
-            for (i in 0 until rows.length()) {
-                val row = rows.getJSONObject(i)
-                presence[row.getString("mailbox_id")] = row.optBoolean("online") to row.optString("last_seen").ifBlank { null }
-            }
-        } catch (_: Exception) { }
+    private fun pullMail(): org.json.JSONArray {
+        val out = org.json.JSONArray()
+        var cursor: String? = null
+        repeat(8) {
+            val page = relay.fetch(token, cursor)
+            val items = page.optJSONArray("items") ?: org.json.JSONArray()
+            for (i in 0 until items.length()) out.put(items.getJSONObject(i))
+            val next = page.optString("next")
+            if (next.isBlank() || items.length() == 0) return out
+            cursor = next
+        }
+        return out
     }
 
     fun sendLocation(peer: Peer, lat: Double, lon: Double, until: Long) {
@@ -958,36 +965,40 @@ class Session(private val relay: Relay) {
         val innerBytes = try {
             Seal.openOuter(id.xSk, Bytes.b64d(blobB64))
         } catch (_: Exception) {
-            return false
+            return true
         }
         val inner = try {
             JSONObject(Bytes.fromUtf8(innerBytes))
         } catch (_: Exception) {
-            return false
+            return true
         }
         val signed = try {
             val rest = JSONObject(inner.toString()).apply { remove("sig") }
             Crypto.verify(Bytes.b64d(inner.getString("sid")), Bytes.utf8(Canonical.of(rest)), Bytes.b64d(inner.getString("sig")))
         } catch (_: Exception) {
-            return false
+            return true
         }
         if (!signed) return true
         val mid = inner.getString("mid")
         val fromEd = Bytes.b64d(inner.getString("sid"))
         val fromX = Bytes.b64d(inner.getString("spk"))
+        val kemPub = signedKem(inner, fromEd)
         peers[mid]?.let { existing ->
-            if (!existing.edPk.contentEquals(fromEd)) {
+            if (!existing.edPk.contentEquals(fromEd) || !existing.xPk.contentEquals(fromX)) {
                 existing.safetyChanged = true
                 existing.verified = false
             }
+            if (kemPub != null) noteMlkem(existing, kemPub)
         }
         var st = ratchets[mid]
         val created = st == null
+        var usedOpk: Int? = null
         if (st == null) {
             val kind = inner.optString("t")
             if (kind != "pkmsg" && kind != "intro") return false
             if (!inner.has("ek")) return false
             val opkId = if (inner.has("used_opk") && !inner.isNull("used_opk")) inner.getInt("used_opk") else null
+            usedOpk = opkId
             val opkSk = if (opkId == null) null else opks.firstOrNull { it.first == opkId }?.second?.sk
             if (opkId != null && opkSk == null) return false
             var sk = Ratchet.x3dhBob(id.xSk, spk.sk, fromX, Bytes.b64d(inner.getString("ek")), opkSk)
@@ -1010,7 +1021,10 @@ class Session(private val relay: Relay) {
         } catch (_: Exception) {
             return false
         }
-        if (created) ratchets[mid] = state
+        if (created) {
+            ratchets[mid] = state
+            if (usedOpk != null) opks.removeAll { it.first == usedOpk }
+        }
         publishSession(mid)
         sessionDirty = true
         val kind = pt.optString("kind")
@@ -1033,6 +1047,7 @@ class Session(private val relay: Relay) {
             val peer = peers.getOrPut(mid) {
                 Peer(mid, fromEd, fromX, mid.take(6), accepted = false)
             }
+            if (kemPub != null) noteMlkem(peer, kemPub)
             val raw = data.optString("bytesB64").ifBlank { null }
             val item = StatusItem(
                 pt.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
@@ -1055,6 +1070,7 @@ class Session(private val relay: Relay) {
             val peer = peers.getOrPut(mid) {
                 Peer(mid, fromEd, fromX, mid.take(6), accepted = false)
             }
+            if (kemPub != null) noteMlkem(peer, kemPub)
             val raw = data.optString("bytesB64").ifBlank { null }
             if (data.optBoolean("clear") || raw == null) {
                 peer.avatarId = ""
@@ -1116,6 +1132,7 @@ class Session(private val relay: Relay) {
         val peer = peers.getOrPut(mid) {
             Peer(mid, Bytes.b64d(inner.getString("sid")), fromX, mid.take(6), accepted = false)
         }
+        if (kemPub != null) noteMlkem(peer, kemPub)
         val bytesB64 = pt.optString("bytesB64").ifBlank { null }
         val msgKind = if (kind in listOf("photo", "voice", "file")) kind else "text"
         val label = when (msgKind) {
@@ -1267,10 +1284,53 @@ class Session(private val relay: Relay) {
         if (ready) relay.eraseDevice(token, dev)
     }
 
-    fun addFromDirectory(handle: String, mailboxId: String, edB64: String, xB64: String): Peer {
-        val p = Peer(mailboxId, Bytes.b64d(edB64), Bytes.b64d(xB64), "@$handle")
-        peers[mailboxId] = p
+    fun addFromDirectory(row: org.json.JSONObject): Peer {
+        val handle = row.optString("handle")
+        return addChecked(row, if (handle.isNotEmpty()) "@$handle" else "No handle")
+    }
+
+    private fun addChecked(row: org.json.JSONObject, label: String): Peer {
+        val checked = Crypto.verifyRelayIdentity(row)
+        val mid = row.getString("mailbox_id")
+        if (mid == id.mailboxId) error("That is this account.")
+        if (blocked.contains(mid)) error("That person is blocked.")
+        val p = Peer(mid, checked.ed, checked.x, label, mlkemPk = checked.mlkem)
+        peers[mid] = p
         return p
+    }
+
+    private fun mlkemFrom(o: org.json.JSONObject): ByteArray? {
+        val raw = o.optString("mlkemPk")
+        if (raw.isBlank()) return null
+        return try {
+            val pub = Bytes.b64d(raw)
+            if (pub.size == 1184) pub else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun signedKem(inner: org.json.JSONObject, ed: ByteArray): ByteArray? {
+        val raw = inner.optString("ikem")
+        if (raw.isBlank()) return null
+        return try {
+            val pub = Bytes.b64d(raw)
+            val sig = inner.optString("ikem_sig")
+            if (pub.size == 1184 && sig.isNotBlank() && Crypto.verify(ed, Crypto.mlkemMessage(pub), Bytes.b64d(sig))) pub else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun noteMlkem(peer: Peer, pub: ByteArray) {
+        val current = peer.mlkemPk
+        if (current != null && current.contentEquals(pub)) return
+        val had = current != null
+        peer.mlkemPk = pub
+        if (had || peer.verified) {
+            peer.verified = false
+            peer.safetyChanged = true
+        }
     }
 
     fun deviceRows(): org.json.JSONArray {
@@ -1366,7 +1426,8 @@ class Session(private val relay: Relay) {
                     .put("accepted", p.accepted)
                     .put("verified", p.verified)
                     .put("blocked", p.blocked || blocked.contains(k))
-                    .put("avatarId", p.avatarId ?: JSONObject.NULL),
+                    .put("avatarId", p.avatarId ?: JSONObject.NULL)
+                    .put("mlkemPk", p.mlkemPk?.let { Bytes.b64e(it) } ?: JSONObject.NULL),
             )
         }
         val threadsJ = JSONObject()
@@ -1539,20 +1600,24 @@ class Session(private val relay: Relay) {
                 val nextAvatar = if (o.has("avatarId") && !o.isNull("avatarId")) o.optString("avatarId") else prev?.avatarId
                 val edRaw = o.optString("edPk")
                 val xRaw = o.optString("xPk")
+                val nextKem = mlkemFrom(o) ?: prev?.mlkemPk
+                val prevKem = prev?.mlkemPk
+                val kemChanged = prevKem != null && nextKem != null && !prevKem.contentEquals(nextKem)
                 peers[k] = Peer(
                     o.optString("mailboxId", k),
                     if (edRaw.isNotBlank()) Bytes.b64d(edRaw) else prev?.edPk ?: ByteArray(32),
                     if (xRaw.isNotBlank()) Bytes.b64d(xRaw) else prev?.xPk ?: ByteArray(32),
                     name,
                     (prev?.accepted == true) || o.optBoolean("accepted"),
-                    (prev?.verified == true) || o.optBoolean("verified"),
+                    if (kemChanged) false else (prev?.verified == true) || o.optBoolean("verified"),
                     prev?.disappearSec,
-                    prev?.safetyChanged == true,
+                    prev?.safetyChanged == true || kemChanged,
                     (prev?.blocked == true) || o.optBoolean("blocked"),
                     o.optString("nickname").ifBlank { prev?.nickname },
                     if (o.has("mutedUntil") && !o.isNull("mutedUntil")) o.optLong("mutedUntil") else prev?.mutedUntil,
                     nextAvatar,
                     if (nextAvatar == prev?.avatarId) prev?.avatarB64 else null,
+                    nextKem,
                 )
             }
         }
@@ -1900,7 +1965,7 @@ class Session(private val relay: Relay) {
     }
 
     fun setProfilePhoto(bytes: ByteArray) {
-        if (bytes.size > 1_500_000) error("Profile photo is too large.")
+        if (bytes.size > 512 * 1024) error("Profile photo is too large.")
         avatarId = java.util.UUID.randomUUID().toString()
         avatarB64 = Bytes.b64e(bytes)
         peers.values.filter { it.accepted && !it.blocked && !blocked.contains(it.mailboxId) }.forEach { shareProfileWith(it) }
@@ -1941,7 +2006,7 @@ class Session(private val relay: Relay) {
     fun publishStatus(text: String, bytes: ByteArray? = null, mime: String? = null, name: String? = null) {
         val body = text.trim()
         if (body.isEmpty() && (bytes == null || bytes.isEmpty())) return
-        if (bytes != null && bytes.size > 3_000_000) error("Keep status files under 3 MB.")
+        if (bytes != null && bytes.size > 512 * 1024) error("Keep status files under 512 KB.")
         val until = System.currentTimeMillis() + 86_400_000L
         val itemId = java.util.UUID.randomUUID().toString()
         val att = if (bytes == null || bytes.isEmpty()) null else java.util.UUID.randomUUID().toString()
@@ -2551,14 +2616,14 @@ class Session(private val relay: Relay) {
     private fun ensureAlice(peer: Peer) {
         if (ratchets[peer.mailboxId] != null) return
         val bundle = relay.prekey(peer.mailboxId, token)
+        val bobSpk = checkBundle(peer, bundle)
         val eph = Crypto.freshX()
-        val bobSpk = Bytes.b64d(bundle.getJSONObject("signed_prekey").getString("pub_b64"))
         val opkRow = bundle.optJSONObject("one_time_prekey")
         val opk = opkRow?.let { Bytes.b64d(it.getString("pub_b64")) }
         var sk = Ratchet.x3dhAlice(id.xSk, eph.sk, peer.xPk, bobSpk, opk)
-        val mlkem = bundle.optString("identity_mlkem_b64")
-        if (mlkem.isNotBlank() && id.pqSeed.size == 64) {
-            val enc = Crypto.pqEncaps(Bytes.b64d(mlkem))
+        val mlkem = peer.mlkemPk
+        if (mlkem != null && mlkem.size == 1184 && id.pqSeed.size == 64) {
+            val enc = Crypto.pqEncaps(mlkem)
             sk = Ratchet.hybridRoot(sk, enc.second)
             pendingPq[peer.mailboxId] = enc.first
         }
@@ -2566,6 +2631,33 @@ class Session(private val relay: Relay) {
         ephPk[peer.mailboxId] = eph.pk
         if (opkRow != null) pendingOpk[peer.mailboxId] = opkRow.getInt("key_id")
         pendingPk += peer.mailboxId
+    }
+
+    private fun checkBundle(peer: Peer, bundle: org.json.JSONObject): ByteArray {
+        val ed = Bytes.b64d(bundle.getString("identity_ed25519_b64"))
+        val x = Bytes.b64d(bundle.getString("identity_x25519_b64"))
+        if (!ed.contentEquals(peer.edPk) || !x.contentEquals(peer.xPk) || bundle.optString("mailbox_id") != peer.mailboxId) {
+            error("Identity key does not match this contact.")
+        }
+        val reg = bundle.optString("registration_sig_b64")
+        if (reg.isNotBlank() && !Crypto.verify(ed, Crypto.registrationMessage(peer.mailboxId, x), Bytes.b64d(reg))) {
+            error("This contact's identity signature does not check out.")
+        }
+        val spk = bundle.getJSONObject("signed_prekey")
+        val spkPub = Bytes.b64d(spk.getString("pub_b64"))
+        if (spkPub.size != 32 || !Crypto.verify(ed, Crypto.spkMessage(spk.getInt("key_id"), spkPub), Bytes.b64d(spk.getString("sig_b64")))) {
+            error("Signed prekey failed verification.")
+        }
+        val kemRaw = bundle.optString("identity_mlkem_b64")
+        if (kemRaw.isNotBlank()) {
+            val pub = Bytes.b64d(kemRaw)
+            val sig = bundle.optString("mlkem_sig_b64")
+            if (pub.size != 1184 || sig.isBlank() || !Crypto.verify(ed, Crypto.mlkemMessage(pub), Bytes.b64d(sig))) {
+                error("This contact's ML-KEM key does not check out.")
+            }
+            noteMlkem(peer, pub)
+        }
+        return spkPub
     }
 
     private fun clearSession(peerId: String) {
@@ -2582,5 +2674,10 @@ class Session(private val relay: Relay) {
         if (!isPk) return
         pendingOpk.remove(peerId)?.let { unsigned.put("used_opk", it) }
         pendingPq.remove(peerId)?.let { unsigned.put("pq", Bytes.b64e(it)) }
+        if (id.pqSeed.size == 64) {
+            val pub = Crypto.pqPublic(id.pqSeed)
+            unsigned.put("ikem", Bytes.b64e(pub))
+            unsigned.put("ikem_sig", Bytes.b64e(Crypto.sign(id.edSk, Crypto.mlkemMessage(pub))))
+        }
     }
 }

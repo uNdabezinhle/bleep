@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect, select
@@ -195,7 +196,7 @@ def test_holdings_match_le_guide():
         a = register(c)
         r = c.get(
             f"/v1/ops/holdings/{a['mailbox_id']}",
-            headers={"Authorization": "Bearer test-ops"},
+            headers={"Authorization": f"Bearer {os.environ['BLEEP_OPS_TOKEN']}"},
         )
         assert r.status_code == 200
         body = r.json()
@@ -207,7 +208,7 @@ def test_holdings_match_le_guide():
 
 def test_ops_schema_lists_no_sender():
     with client() as c:
-        r = c.get("/v1/ops/schema", headers={"Authorization": "Bearer test-ops"})
+        r = c.get("/v1/ops/schema", headers={"Authorization": f"Bearer {os.environ['BLEEP_OPS_TOKEN']}"})
         assert r.status_code == 200
         env = " ".join(r.json()["tables"]["envelopes"])
         assert "NO sender" in env

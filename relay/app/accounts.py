@@ -26,7 +26,7 @@ from .crypto import auth_message, verify_ed25519
 from .db import get_session
 from .models import Account, ConfirmToken, Device, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken
 from .rate import check
-from .util import HANDLE_RE, client_ip, hour_band, new_id, require_region, utcnow, valid_mailbox_id
+from .util import HANDLE_RE, client_ip, hour_band, identity_fields, new_id, require_region, utcnow, valid_mailbox_id
 
 router = APIRouter()
 _ph = PasswordHasher()
@@ -507,7 +507,7 @@ async def directory(
             .where(
                 Mailbox.handle.is_not(None),
                 Mailbox.unlink_dead.is_(False),
-                Mailbox.handle.startswith(query),
+                Mailbox.handle.startswith(query, autoescape=True),
             )
             .limit(20)
         )
@@ -516,8 +516,7 @@ async def directory(
         {
             "handle": box.handle,
             "mailbox_id": box.id,
-            "identity_ed25519_b64": b64e(box.identity_ed25519),
-            "identity_x25519_b64": b64e(box.identity_x25519),
+            **identity_fields(box),
         }
         for box in rows
         if box.handle

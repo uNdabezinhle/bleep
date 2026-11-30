@@ -774,8 +774,8 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
                     if (c.moveToFirst()) name = c.getString(0) ?: name
                 }
                 val bytes = if (mime.startsWith("image/")) shrinkJpeg(raw, 1280) else raw
-                if (bytes.size > 3_000_000) {
-                    err = "Keep status files under 3 MB."
+                if (bytes.size > 512 * 1024) {
+                    err = "Keep status files under 512 KB."
                     return@launch
                 }
                 val hits = if (session.guardianMode == "off") emptyList() else Guardian.scanFile(name, mime, bytes) + Guardian.scan(statusText)
@@ -922,12 +922,7 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
             TextButton(onClick = {
                 scope.launch {
                     try {
-                        val p = session.addFromDirectory(
-                            handle,
-                            row.getString("mailbox_id"),
-                            row.getString("identity_ed25519_b64"),
-                            row.getString("identity_x25519_b64"),
-                        )
+                        val p = session.addFromDirectory(row)
                         withContext(Dispatchers.IO) { session.sendIntro(p, hello) }
                         bump()
                         open(p)
@@ -1234,7 +1229,20 @@ fun ThreadPane(
             )
         }
         if (talk != null && groupId == null) {
-            Text(Crypto.safetyNumber(session.id.edPk, talk.edPk), color = Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+            Text(
+                run {
+                    val mine = if (session.id.pqSeed.size == 64) Crypto.pqPublic(session.id.pqSeed) else null
+                    val theirs = talk.mlkemPk
+                    val ready = mine != null && theirs != null && theirs.size == 1184
+                    Crypto.safetyNumber(
+                        Crypto.SafetyParty(session.id.edPk, session.id.xPk, if (ready) mine else null),
+                        Crypto.SafetyParty(talk.edPk, talk.xPk, if (ready) theirs else null),
+                    )
+                },
+                color = Amber,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
         }
         if (safetyBlocked()) {
             Text("Safety number changed. This is a new key. The composer is blocked until you verify — not a toast.", color = Bad, fontSize = 13.sp)
@@ -1268,14 +1276,6 @@ fun ThreadPane(
             return@Column
         }
         if (dm && peer != null) {
-            val seen = session.presence[peer.mailboxId]
-            Text(
-                if (seen?.first == true) "Online. The time is the last mail fetch."
-                else if (seen?.second != null) "Last seen ${preciseSeen(seen.second!!)}."
-                else "No precise status yet.",
-                color = Mute,
-                fontSize = 12.sp,
-            )
             LiveLocationButton(session, peer, bump)
         }
         Text("The system screenshot is blocked while Bleep is open. A photograph of the screen still works.", color = Mute, fontSize = 12.sp)
@@ -1848,14 +1848,6 @@ fun ChannelsBlock(session: Session, bump: () -> Unit) {
         }) { Text("Post", color = Amber) }
     }
     if (err.isNotEmpty()) Text(err, color = Bad)
-}
-
-fun preciseSeen(iso: String): String = try {
-    val odt = java.time.OffsetDateTime.parse(iso)
-    odt.atZoneSameInstant(java.time.ZoneId.systemDefault())
-        .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
-} catch (_: Exception) {
-    iso
 }
 
 fun chatName(p: Peer) = p.nickname?.takeIf { it.isNotBlank() } ?: p.displayName
