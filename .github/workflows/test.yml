@@ -40,7 +40,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
       - name: Android unit tests
         working-directory: android
-        run: ./gradlew testDebugUnitTest --no-daemon
+        run: |
+          # The hosted image already has the SDK. setup-android@v3 asks sdkmanager
+          # for the removed "tools" package and fails before Gradle starts.
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            export ANDROID_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+            echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          fi
+          ./gradlew testDebugUnitTest --no-daemon
