@@ -49,4 +49,5 @@ jobs:
             export ANDROID_HOME="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
             echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           fi
+          chmod +x ./gradlew
           ./gradlew testDebugUnitTest --no-daemon
