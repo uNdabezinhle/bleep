@@ -4,5 +4,9 @@
 
 {$BLEEP_DOMAIN} {
 	encode gzip
-	reverse_proxy web:80
+	reverse_proxy web:80 {
+		# Replace any client-supplied X-Forwarded-For with the address Caddy actually saw.
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
 }

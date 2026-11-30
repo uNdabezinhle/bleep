@@ -1,15 +1,18 @@
 import { expireMute } from "../chat/prefs";
 import { b64d, b64e, fromUtf8 } from "../protocol/bytes";
+import { assertPrekeyBundle, verifyRelayIdentity, type RelayIdentityRow } from "../protocol/bind";
 import {
   authMessage,
   bleepCode,
   freshX,
   generateIdentity,
+  mlkemMessage,
   parseBleepCode,
   REGION,
   registrationMessage,
   sign,
   spkMessage,
+  verify,
   type Identity,
 } from "../protocol/keys";
 import {
@@ -54,11 +57,42 @@ export async function registerOnRelay(id: Identity, spk: SpkHold, opks: OpkHold[
 function mlkemFields(id: Identity): { identity_mlkem_b64: string; mlkem_sig_b64: string } | Record<string, never> {
   if (!id.pqSeed || id.pqSeed.length !== 64) return {};
   const pub = pqPublic(id.pqSeed);
-  const prefix = new Uint8Array([..."BLEEP-MLKEM-v1|"].map((c) => c.charCodeAt(0)));
-  const msg = new Uint8Array(prefix.length + pub.length);
-  msg.set(prefix);
-  msg.set(pub, prefix.length);
-  return { identity_mlkem_b64: b64e(pub), mlkem_sig_b64: b64e(sign(id.edSk, msg)) };
+  return { identity_mlkem_b64: b64e(pub), mlkem_sig_b64: b64e(sign(id.edSk, mlkemMessage(pub))) };
+}
+
+export function ownMlkem(id: Identity): Uint8Array | null {
+  if (!id.pqSeed || id.pqSeed.length !== 64) return null;
+  return pqPublic(id.pqSeed);
+}
+
+/** Keep a verified ML-KEM key. A change after verification blocks sending. */
+export function rememberMlkem(peer: Peer, mlkem: Uint8Array | null | undefined): void {
+  if (!mlkem || mlkem.length !== 1184) return;
+  const next = b64e(mlkem);
+  if (peer.mlkemPk === next) return;
+  const had = Boolean(peer.mlkemPk);
+  peer.mlkemPk = next;
+  if (had || peer.verified) {
+    peer.verified = false;
+    peer.safetyChanged = true;
+  }
+}
+
+export function peerFromRelay(row: RelayIdentityRow, label: string, handle?: string): Peer {
+  const checked = verifyRelayIdentity(row);
+  const peer: Peer = {
+    mailboxId: row.mailbox_id,
+    edPk: b64e(checked.ed),
+    xPk: b64e(checked.x),
+    handle,
+    displayName: label,
+    verified: false,
+    blocked: false,
+    accepted: false,
+    region: REGION,
+  };
+  if (checked.mlkem) peer.mlkemPk = b64e(checked.mlkem);
+  return peer;
 }
 
 export async function login(
@@ -127,14 +161,19 @@ export async function ensureAliceSession(
   const existing = getRatchet(snap, peer.mailboxId);
   if (existing && snap.sessions[peer.mailboxId]?.established) return existing;
   const bundle = await api.prekey(peer.mailboxId, token);
+  const checked = assertPrekeyBundle(peer, bundle);
+  const storedPeer = snap.peers[peer.mailboxId];
+  if (checked.mlkem) {
+    rememberMlkem(peer, checked.mlkem);
+    if (storedPeer && storedPeer !== peer) rememberMlkem(storedPeer, checked.mlkem);
+  }
   const eph = freshX();
-  const bobSpk = b64d(bundle.signed_prekey.pub_b64);
+  const bobSpk = checked.spk;
   const bobOpk = bundle.one_time_prekey ? b64d(bundle.one_time_prekey.pub_b64) : null;
   let sk = x3dhAlice(snap.identity.xSk, eph.sk, b64d(peer.xPk), bobSpk, bobOpk);
   let pqCt: string | undefined;
-  const mlkem = (bundle as { identity_mlkem_b64?: string | null }).identity_mlkem_b64;
-  if (mlkem && snap.identity.pqSeed && snap.identity.pqSeed.length === 64) {
-    const enc = pqEncaps(b64d(mlkem));
+  if (checked.mlkem && snap.identity.pqSeed && snap.identity.pqSeed.length === 64) {
+    const enc = pqEncaps(checked.mlkem);
     sk = hybridRoot(sk, enc.sharedSecret);
     pqCt = b64e(enc.cipherText);
   }
@@ -193,6 +232,7 @@ export async function sendSealed(
     putRatchet(snap, peer.mailboxId, st, rec);
     const stored = snap.sessions[peer.mailboxId] as SessionRec & { ephPk?: string };
     const isPk = Boolean(stored.pendingEphSk);
+    const kemPub = isPk ? ownMlkem(snap.identity) : null;
     const inner = signInner(snap.identity, {
       v: 1,
       t: payload.kind === "intro" ? "intro" : isPk ? "pkmsg" : "msg",
@@ -203,6 +243,8 @@ export async function sendSealed(
       used_opk: stored.pendingOpkId,
       used_spk: stored.pendingSpkId,
       pq: isPk ? stored.pqCt : undefined,
+      ikem: kemPub ? b64e(kemPub) : undefined,
+      ikem_sig: kemPub ? b64e(sign(snap.identity.edSk, mlkemMessage(kemPub))) : undefined,
       h: header,
       ct: b64e(ciphertext),
       ts: Date.now(),
@@ -231,6 +273,7 @@ export type Incoming = {
   fromX: Uint8Array;
   innerType: string;
   mailboxId: string;
+  mlkem?: Uint8Array;
 };
 
 export type OpenedMail = { ack: boolean; incoming: Incoming | null };
@@ -243,7 +286,11 @@ export function openIncoming(
   return openForAck(snap, blobB64, holds).incoming;
 }
 
-/** ack is true only after a bad signature or a ratchet open. A ratchet miss stays on the relay. */
+/**
+ * ack is true when this mailbox can never open the envelope (outer decrypt,
+ * malformed inner, bad signature) or after the ratchet opens. A ratchet miss
+ * stays, so another device that has the session can still open it.
+ */
 export function openForAck(
   snap: VaultSnapshot,
   blobB64: string,
@@ -253,20 +300,30 @@ export function openForAck(
   try {
     innerBytes = openOuter(snap.identity.xSk, b64d(blobB64));
   } catch {
-    return { ack: false, incoming: null };
+    return { ack: true, incoming: null };
   }
-  const inner = decodeInner(innerBytes);
+  let inner: ReturnType<typeof decodeInner>;
+  try {
+    inner = decodeInner(innerBytes);
+  } catch {
+    return { ack: true, incoming: null };
+  }
+  if (!inner?.sid || !inner.sig || !inner.ct || !inner.h) return { ack: true, incoming: null };
   if (!verifyInner(inner)) return { ack: true, incoming: null };
   const fromEd = b64d(inner.sid);
   const fromX = b64d(inner.spk);
   const peerId = inner.mid || findPeerId(snap, fromEd) || "pending:" + b64e(fromEd).slice(0, 12);
+  const mlkem = signedKem(fromEd, inner.ikem, inner.ikem_sig);
 
   let st = getRatchet(snap, peerId);
+  const fresh = !st;
+  let usedOpk: number | undefined;
   if (!st) {
     if (inner.t !== "pkmsg" && inner.t !== "intro") return { ack: false, incoming: null };
     if (!inner.ek) return { ack: false, incoming: null };
     const aliceEph = b64d(inner.ek);
     const opk = inner.used_opk != null ? holds.opks.find((k) => k.id === inner.used_opk) : undefined;
+    if (inner.used_opk != null && !opk) return { ack: false, incoming: null };
     let sk = x3dhBob(snap.identity.xSk, holds.spk.sk, fromX, aliceEph, opk?.sk ?? null);
     if (inner.pq) {
       if (!snap.identity.pqSeed || snap.identity.pqSeed.length !== 64) return { ack: false, incoming: null };
@@ -277,6 +334,7 @@ export function openForAck(
       }
     }
     st = initBob(sk, holds.spk.sk, holds.spk.pk);
+    usedOpk = opk?.id;
   }
   let pt: Uint8Array;
   try {
@@ -285,8 +343,22 @@ export function openForAck(
     return { ack: false, incoming: null };
   }
   putRatchet(snap, peerId, st);
+  if (fresh && usedOpk != null) {
+    snap.prekeys.opks = snap.prekeys.opks.filter((k) => k.id !== usedOpk);
+  }
   const payload = JSON.parse(fromUtf8(pt)) as Payload;
-  return { ack: true, incoming: { payload, fromEd, fromX, innerType: inner.t, mailboxId: peerId } };
+  return { ack: true, incoming: { payload, fromEd, fromX, innerType: inner.t, mailboxId: peerId, mlkem } };
+}
+
+function signedKem(ed: Uint8Array, pubB64?: string, sigB64?: string): Uint8Array | undefined {
+  if (!pubB64 || !sigB64) return undefined;
+  try {
+    const pub = b64d(pubB64);
+    if (pub.length !== 1184 || !verify(ed, mlkemMessage(pub), b64d(sigB64))) return undefined;
+    return pub;
+  } catch {
+    return undefined;
+  }
 }
 
 function findPeerId(snap: VaultSnapshot, edPk: Uint8Array): string | null {
@@ -363,7 +435,13 @@ export function myCode(id: Identity): string {
 }
 
 export function pairSafety(me: Identity, peer: Peer): string {
-  return safetyNumber(me.edPk, b64d(peer.edPk));
+  const mine = ownMlkem(me);
+  const theirs = peer.mlkemPk ? b64d(peer.mlkemPk) : null;
+  const kemReady = Boolean(mine && theirs && theirs.length === 1184);
+  return safetyNumber(
+    { ed: me.edPk, x: me.xPk, mlkem: kemReady ? mine : null },
+    { ed: b64d(peer.edPk), x: b64d(peer.xPk), mlkem: kemReady ? theirs : null },
+  );
 }
 
 export { generateIdentity, REGION };

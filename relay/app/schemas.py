@@ -49,6 +49,8 @@ class PrekeyBundleOut(BaseModel):
     signed_prekey: SignedPrekeyIn
     one_time_prekey: PrekeyIn | None = None
     identity_mlkem_b64: str | None = None
+    mlkem_sig_b64: str | None = None
+    registration_sig_b64: str | None = None
 
 
 class DropIn(BaseModel):
@@ -81,6 +83,9 @@ class HandleOut(BaseModel):
     mailbox_id: str
     identity_ed25519_b64: str
     identity_x25519_b64: str
+    registration_sig_b64: str | None = None
+    identity_mlkem_b64: str | None = None
+    mlkem_sig_b64: str | None = None
 
 
 class HealthOut(BaseModel):

@@ -2,6 +2,7 @@ package za.bleep.personal.protocol
 
 import org.bouncycastle.crypto.agreement.X25519Agreement
 import org.bouncycastle.crypto.digests.SHA256Digest
+import org.bouncycastle.crypto.digests.SHA512Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.modes.ChaCha20Poly1305
 import org.bouncycastle.crypto.params.AEADParameters
@@ -175,6 +176,12 @@ object Crypto {
         return ByteArray(32).also { d.doFinal(it, 0) }
     }
 
+    fun sha512(data: ByteArray): ByteArray {
+        val d = SHA512Digest()
+        d.update(data, 0, data.size)
+        return ByteArray(64).also { d.doFinal(it, 0) }
+    }
+
     fun spkMessage(keyId: Int, pub: ByteArray): ByteArray {
         val id = ByteArray(4)
         id[0] = (keyId ushr 24).toByte()
@@ -186,6 +193,32 @@ object Crypto {
 
     fun registrationMessage(mailboxId: String, xPk: ByteArray): ByteArray =
         Bytes.concat(Bytes.utf8("BLEEP-REG-v1|"), Bytes.utf8(mailboxId), Bytes.utf8("|"), xPk)
+
+    fun mlkemMessage(pub: ByteArray): ByteArray = Bytes.concat(Bytes.utf8("BLEEP-MLKEM-v1|"), pub)
+
+    data class SafetyParty(val ed: ByteArray, val x: ByteArray, val mlkem: ByteArray?)
+
+    data class CheckedIdentity(val ed: ByteArray, val x: ByteArray, val mlkem: ByteArray?)
+
+    fun verifyRelayIdentity(row: org.json.JSONObject): CheckedIdentity {
+        val mid = row.getString("mailbox_id")
+        val ed = Bytes.b64d(row.getString("identity_ed25519_b64"))
+        val x = Bytes.b64d(row.getString("identity_x25519_b64"))
+        val sigRaw = row.optString("registration_sig_b64")
+        if (ed.size != 32 || x.size != 32 || sigRaw.isBlank() || !verify(ed, registrationMessage(mid, x), Bytes.b64d(sigRaw))) {
+            error("This contact's identity signature does not check out.")
+        }
+        return CheckedIdentity(ed, x, checkedKem(ed, row.optString("identity_mlkem_b64"), row.optString("mlkem_sig_b64")))
+    }
+
+    private fun checkedKem(ed: ByteArray, pubB64: String, sigB64: String): ByteArray? {
+        if (pubB64.isBlank()) return null
+        val pub = Bytes.b64d(pubB64)
+        if (pub.size != 1184 || sigB64.isBlank() || !verify(ed, mlkemMessage(pub), Bytes.b64d(sigB64))) {
+            error("This contact's ML-KEM key does not check out.")
+        }
+        return pub
+    }
 
     fun authMessage(mailboxId: String, nonce: String): ByteArray =
         Bytes.utf8("BLEEP-AUTH-v1|$mailboxId|$nonce")
@@ -222,15 +255,31 @@ object Crypto {
         return Triple(p[2], Bytes.b64d(p[3]), Bytes.b64d(p[4]))
     }
 
-    fun safetyNumber(edA: ByteArray, edB: ByteArray): String {
-        val cmp = edA.zip(edB).map { (a, b) -> (a.toInt() and 0xff) - (b.toInt() and 0xff) }.firstOrNull { it != 0 } ?: 0
-        val x = if (cmp <= 0) edA else edB
-        val y = if (cmp <= 0) edB else edA
-        val h = sha256(Bytes.concat(x, y))
-        val digits = Bytes.hex(h).map { c ->
-            if (c in 'a'..'f') ((c.code - 87) % 10).digitToChar() else c
-        }.joinToString("").take(60)
-        return digits.chunked(5).joinToString(" ")
+    fun safetyNumber(a: SafetyParty, b: SafetyParty): String {
+        val pa = partyBytes(a)
+        val pb = partyBytes(b)
+        val (x, y) = if (compareUnsigned(pa, pb) <= 0) pa to pb else pb to pa
+        val digest = sha512(Bytes.concat(Bytes.utf8("BLEEP-SAFETY-v2|"), x, y))
+        return (0 until 12).joinToString(" ") { i ->
+            var n = 0L
+            for (j in 0 until 5) n = (n shl 8) or (digest[i * 5 + j].toLong() and 0xff)
+            (n % 100000).toString().padStart(5, '0')
+        }
+    }
+
+    private fun partyBytes(p: SafetyParty): ByteArray {
+        val mlkem = if (p.mlkem != null && p.mlkem.size == 1184) p.mlkem else ByteArray(0)
+        val flag = byteArrayOf(if (mlkem.size == 1184) 1 else 0)
+        return Bytes.concat(p.ed, p.x, flag, mlkem)
+    }
+
+    private fun compareUnsigned(a: ByteArray, b: ByteArray): Int {
+        val n = minOf(a.size, b.size)
+        for (i in 0 until n) {
+            val d = (a[i].toInt() and 0xff) - (b[i].toInt() and 0xff)
+            if (d != 0) return d
+        }
+        return a.size - b.size
     }
 }
 

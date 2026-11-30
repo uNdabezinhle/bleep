@@ -37,14 +37,22 @@ A device-only mailbox (no account) still uses a random mailbox id and random
 keys. The mailbox routing ID is not the identity public key. Remote unlink
 marks the mailbox dead and the client registers a new routing ID (T13).
 
-`GET /v1/mail` returns sealed envelopes. A current client sends
-`X-Bleep-Retain: 1`, and that fetch does not delete the rows. A fetch
-without the header still deletes the rows it returned, so an older app
-keeps working.
+`GET /v1/mail` returns up to 50 sealed envelopes, oldest first. A current
+client sends `X-Bleep-Retain: 1`, and that fetch does not delete the rows.
+A fetch without the header still deletes the rows it returned, so an older
+app keeps working. When the page is full the response carries
+`X-Bleep-Next-Cursor`. The next request passes that value as `cursor`.
+The cursor is the creation time and id of the last row, so a client can
+walk past envelopes it must leave for another device.
 `POST /v1/mail/ack` deletes ids for that mailbox only. A client acks an
-envelope after the signature checks and the ratchet opens. If the ratchet
-does not open, the envelope stays until a device that can open it acks it,
-or until the TTL sweep. There is still no sender column.
+envelope after the signature checks and the ratchet opens. It also acks an
+envelope whose outer layer this mailbox cannot open, and an inner payload
+that is not a signed message: every device of this mailbox shares the
+X25519 identity, so that blob can never become mail. If the ratchet does
+not open, the envelope stays until a device that can open it acks it, or
+until the TTL sweep. There is still no sender column. An envelope is at
+most 1 MiB. The mailbox quota stays 64 MiB. A sealed file the client puts
+inside an envelope stays under 512 KB before encoding.
 
 A 1:1 call is a sealed payload `kind=call`. `phase` is `offer`, `answer`,
 `ice`, `hangup`, or `missed`. The SDP and the ICE candidate are inside that
@@ -107,10 +115,30 @@ signup still works and the response says the address was not confirmed because
 reset mail is not configured.
 
 `GET /v1/directory?q=` is a prefix of a published handle, at least 2 characters,
-authenticated with a mailbox token, 20 hits, rate-limited. Hits return the
-handle and identity public keys. They never return email. Queries are not
-stored. Exact `@handle` resolve stays. Search by email or display name is not
-a route.
+authenticated with a mailbox token, 20 hits, rate-limited. `_` and `%` in the
+query are literal. Hits return the handle, the Ed25519 and X25519 identity
+keys, the registration signature, and the ML-KEM public key with its
+signature when both were stored. They never return email. Queries are not
+stored. Exact `@handle` and short-id resolve return the same identity
+fields. Search by email or display name is not a route.
+
+A client that adds someone by handle, short id, or directory verifies the
+registration signature (`BLEEP-REG-v1|<mailbox id>|<x25519 public>`) under
+the Ed25519 key before it keeps the X25519 key. It rejects the row when the
+signature is missing or wrong. Before X3DH it checks that the prekey bundle
+is for that same identity, that the signed prekey verifies
+(`BLEEP-SPK-v1|` plus the 4-byte key id plus the public key), and that an
+ML-KEM key verifies (`BLEEP-MLKEM-v1|` plus the public key). A bad signature
+aborts the session. A mailbox registered before those signatures were stored
+can still be added from a Bleep code, because that code already carries both
+identity keys, and the signed prekey on the bundle is still checked. A
+handle lookup of that older mailbox fails until it registers again.
+
+The first sealed message may include `ikem` and `ikem_sig`, the sender's
+ML-KEM public key and the same ML-KEM signature. The receiver keeps the key
+only when that signature verifies. One-time prekey private keys are deleted
+on the client after the first message that uses them opens. The relay pops
+an one-time prekey with a single `DELETE … RETURNING`.
 
 Password reset stores a single-use token hash for 30 minutes and replaces the
 verifier only. The mail does not contain the recovery code. A known email and
@@ -123,9 +151,17 @@ Bleep code (also the QR payload):
 BLEEP1:<region>:<mailbox_id>:<ed25519_b64url>:<x25519_b64url>
 ```
 
-Safety number: 60 decimal digits, groups of 5, from SHA-256 of the sorted
-pair of Ed25519 public keys. A key-change is a blocking warning, not a toast
-(T5).
+Safety number (`BLEEP-SAFETY-v2`): 60 decimal digits, 12 groups of 5. Each
+side is `ed25519 (32) || x25519 (32) || flag || ml-kem-768 public`. The flag
+is `0x01` when that side has a 1184-byte ML-KEM key and `0x00` otherwise.
+The two encodings are sorted as unsigned bytes. The digest is
+SHA-512(`BLEEP-SAFETY-v2|` || first || second). Each group is five digest
+bytes, big-endian, mod 100000, padded to five digits. Web and Android use
+this construction. A client includes ML-KEM for both parties when it has
+verified both keys, and for neither party until then, so the two phones
+show the same number. A number from an older build, which hashed only the
+Ed25519 keys, will not match. A key-change is a blocking warning, not a
+toast (T5). The shared vector is `testdata/safety-v2.json`.
 
 ## Sealed mailbox
 
@@ -165,7 +201,7 @@ returns `421` and the client fails closed (T21). Silent roam is a bug.
 
 ## Chamber and Guardian
 
-A public channel post is plaintext on the relay. Any live mailbox can read it. Precise last-seen is the mailbox timestamp of the latest mail fetch, returned only to an authenticated mailbox, and “online” means that timestamp is under 45 seconds old. Live location is a sealed 1:1 message the sender starts and can stop. It is not a background tracker. The Android client sets FLAG_SECURE, which blocks the system screenshot and screen recording. A photograph of the screen still works. The browser cannot stop a screenshot.
+A public channel post is plaintext on the relay. Any live mailbox can read it. The relay does not answer last-seen or online. `GET /v1/presence` requires a live device and is rate-limited, and its body is an empty list. Mail fetch still records an hour-band in `last_connect_band`. It does not publish a precise timestamp. Live location is a sealed 1:1 message the sender starts and can stop. It is not a background tracker. The Android client sets FLAG_SECURE, which blocks the system screenshot and screen recording. A photograph of the screen still works. The browser cannot stop a screenshot. `/v1/wake` checks the device the same way an HTTP route does, and closes the socket when that device is revoked or erased.
 
 Chamber and Guardian are client modes. A Chamber is a fresh keypair + mailbox
 + store + lock + burn deadline. The relay stores an extra ciphertext under an

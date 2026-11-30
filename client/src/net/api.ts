@@ -46,12 +46,21 @@ export const api = {
     req(`/v1/mailboxes/${mailboxId}/prekey`, { headers: headers(token) }),
   drop: (token: string, body: unknown) =>
     req("/v1/mail", { method: "POST", headers: headers(token), body: JSON.stringify(body) }),
-  fetch: (token: string) =>
-    req("/v1/mail", { headers: { ...(headers(token) as Record<string, string>), "X-Bleep-Retain": "1" } }),
+  fetch: async (token: string, cursor?: string | null) => {
+    const q = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    const res = await fetch(base() + "/v1/mail" + q, {
+      headers: { ...(headers(token) as Record<string, string>), "X-Bleep-Retain": "1" },
+    });
+    if (res.status === 421) {
+      const body = await res.json().catch(() => ({}));
+      throw new RegionMismatch(body?.detail?.pinned ?? REGION, body?.detail?.got ?? "?");
+    }
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    const items = (await res.json()) as { id: string; blob_b64: string }[];
+    return { items, nextCursor: res.headers.get("X-Bleep-Next-Cursor") };
+  },
   ackMail: (token: string, ids: string[]) =>
     req("/v1/mail/ack", { method: "POST", headers: headers(token), body: JSON.stringify({ ids: ids.slice(0, 50) }) }),
-  presence: (token: string, ids: string[]) =>
-    req("/v1/presence?" + ids.slice(0, 30).map((id) => "mailbox_id=" + encodeURIComponent(id)).join("&"), { headers: headers(token) }),
   pushKey: (token: string) => req("/v1/push/vapid", { headers: headers(token) }),
   putPush: (token: string, body: unknown) =>
     req("/v1/push", { method: "PUT", headers: headers(token), body: JSON.stringify(body) }),

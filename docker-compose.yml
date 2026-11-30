@@ -24,14 +24,19 @@ services:
       timeout: 3s
       retries: 20
     restart: unless-stopped
+    networks:
+      inside: {}
 
   relay:
     build: ./relay
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-bleep}:${POSTGRES_PASSWORD:-bleep}@postgres:5432/${POSTGRES_DB:-bleep}
       BLEEP_REGION: ${BLEEP_REGION:-ZA-JHB}
-      BLEEP_TOKEN_SECRET: ${BLEEP_TOKEN_SECRET:-dev-only-change-me}
-      BLEEP_OPS_TOKEN: ${BLEEP_OPS_TOKEN:-dev-ops}
+      BLEEP_TOKEN_SECRET: ${BLEEP_TOKEN_SECRET:?Set BLEEP_TOKEN_SECRET to at least 32 bytes}
+      BLEEP_OPS_TOKEN: ${BLEEP_OPS_TOKEN:?Set BLEEP_OPS_TOKEN to at least 32 bytes}
+      # web is 172.28.10.20. caddy, when the public overlay is up, is 172.28.10.30.
+      FORWARDED_ALLOW_IPS: 172.28.10.20,172.28.10.30
+      BLEEP_TRUSTED_PROXIES: 172.28.10.20,172.28.10.30
       BLEEP_MAX_TTL_SECONDS: ${BLEEP_MAX_TTL_SECONDS:-129600}
       BLEEP_ENV: ${BLEEP_ENV:-box}
       BLEEP_VAPID_PUBLIC: ${BLEEP_VAPID_PUBLIC:-}
@@ -42,6 +47,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      inside: {}
     healthcheck:
       test:
         [
@@ -68,6 +75,9 @@ services:
     depends_on:
       relay:
         condition: service_healthy
+    networks:
+      inside:
+        ipv4_address: 172.28.10.20
     restart: unless-stopped
 
   coturn:
@@ -120,3 +130,10 @@ services:
 volumes:
   pgdata:
   web-download:
+
+# Fixed addresses so the relay can trust forwarded client IPs from web and caddy only.
+networks:
+  inside:
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24

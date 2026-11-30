@@ -118,6 +118,10 @@ export function spkMessage(keyId: number, pub: Uint8Array): Uint8Array {
   return concat(utf8("BLEEP-SPK-v1|"), id, pub);
 }
 
+export function mlkemMessage(pub: Uint8Array): Uint8Array {
+  return concat(utf8("BLEEP-MLKEM-v1|"), pub);
+}
+
 export function registrationMessage(mailboxId: string, xPk: Uint8Array): Uint8Array {
   return concat(utf8("BLEEP-REG-v1|"), utf8(mailboxId), utf8("|"), xPk);
 }

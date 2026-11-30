@@ -54,11 +54,11 @@ describe("live Public Bleep (TV-L1-01 / TV-L1-02)", () => {
       text: "sawubona",
     });
 
-    const mail = (await api.fetch(bReg.token)) as { blob_b64: string }[];
-    expect(mail.length).toBeGreaterThan(0);
-    expect(JSON.stringify(mail[0])).not.toContain(alice.mailboxId);
+    const mail = await api.fetch(bReg.token);
+    expect(mail.items.length).toBeGreaterThan(0);
+    expect(JSON.stringify(mail.items[0])).not.toContain(alice.mailboxId);
 
-    const inc = openIncoming(bSnap, mail[0].blob_b64, bKeys);
+    const inc = openIncoming(bSnap, mail.items[0].blob_b64, bKeys);
     expect(inc).not.toBeNull();
     expect(inc!.payload).toMatchObject({ kind: "text", text: "sawubona" });
 

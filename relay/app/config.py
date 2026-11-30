@@ -1,4 +1,8 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEV_TOKEN_SECRET = "dev-only-change-me"
+_DEV_OPS_TOKEN = "dev-ops"
 
 
 class Settings(BaseSettings):
@@ -6,10 +10,11 @@ class Settings(BaseSettings):
 
     bleep_region: str = "ZA-JHB"
     database_url: str = "sqlite+aiosqlite:///./bleep.db"
-    bleep_token_secret: str = "dev-only-change-me"
-    bleep_ops_token: str = "dev-ops"
+    bleep_token_secret: str = _DEV_TOKEN_SECRET
+    bleep_ops_token: str = _DEV_OPS_TOKEN
     bleep_max_ttl_seconds: int = 36 * 3600
-    bleep_envelope_max_bytes: int = 8 * 1024 * 1024
+    # 1 MiB is 1/64 of the mailbox quota, so a handful of blobs cannot fill it.
+    bleep_envelope_max_bytes: int = 1 * 1024 * 1024
     bleep_mailbox_quota_bytes: int = 64 * 1024 * 1024
     bleep_drops_per_hour: int = 400
     bleep_prekey_fetch_per_hour: int = 120
@@ -27,6 +32,26 @@ class Settings(BaseSettings):
     bleep_vapid_sub: str = "mailto:hello@bleep.de5.net"
     turn_user: str = "bleep"
     turn_pass: str = "bleep-dev"
+    # Comma-separated proxy addresses allowed to set X-Forwarded-For. Empty trusts nobody.
+    bleep_trusted_proxies: str = ""
+
+    @model_validator(mode="after")
+    def refuse_weak_secrets(self) -> "Settings":
+        if self.bleep_env == "dev":
+            return self
+        weak: list[str] = []
+        for name, default in (
+            ("bleep_token_secret", _DEV_TOKEN_SECRET),
+            ("bleep_ops_token", _DEV_OPS_TOKEN),
+        ):
+            value = getattr(self, name)
+            if value == default or len(value.encode("utf-8")) < 32:
+                weak.append(name)
+        if weak:
+            raise ValueError(
+                "Refusing to start outside BLEEP_ENV=dev with default or short secrets: " + ", ".join(weak)
+            )
+        return self
 
 
 settings = Settings()

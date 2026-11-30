@@ -16,10 +16,12 @@ It is a working draft implementation, **not an audit**. Store text must not say 
 ## Run (containerized)
 
 ```bash
+cp .env.example .env
+# put at least 32 bytes in BLEEP_TOKEN_SECRET and BLEEP_OPS_TOKEN
 docker compose up --build
 ```
 
-The invite client is published on **http://localhost:8090** (8080 is often taken by other local stacks).
+The invite client is published on **http://localhost:8090** (8080 is often taken by other local stacks). Compose will not start while those two secrets are empty.
 
 Public test, pilot, and production boxes are three always-on VMs on one Oracle Cloud Always Free tenancy in Johannesburg. Steps, firewall, and the TLS overlay are in [`deploy/README.md`](deploy/README.md). Cloudflare can host the DNS. It cannot host the relay, Postgres, or in-region TURN. A laptop tunnel does not publish TURN.
 
@@ -87,7 +89,7 @@ Typical yield matches `BLEEP-SDLC-008`: mailbox created band, last connect hour-
 
 ## Protocol
 
-See `docs/PROTOCOL.md`. Crypto is Signal-lineage X3DH + double ratchet (`@noble/curves`, ChaCha20-Poly1305). Relays never hold inner plaintext.
+See `docs/PROTOCOL.md`. Crypto is Signal-lineage X3DH + double ratchet (`@noble/curves`, ChaCha20-Poly1305). Relays never hold inner plaintext. Clients check the signed prekey, the ML-KEM key, and the registration signature on a handle or short-id lookup before they use those keys. The safety number covers the Ed25519 key, the X25519 key, and the ML-KEM key when one is present. The relay does not serve last-seen. `docker compose` will not start until `BLEEP_TOKEN_SECRET` and `BLEEP_OPS_TOKEN` are set, and outside `BLEEP_ENV=dev` the relay refuses those old defaults and any secret under 32 bytes.
 
 ## Android (Loop 1)
 

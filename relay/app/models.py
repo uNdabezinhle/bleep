@@ -26,6 +26,8 @@ class Mailbox(Base):
     bytes_in_flight: Mapped[int] = mapped_column(Integer, default=0)
     account_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     mlkem_pub: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    mlkem_sig: Mapped[bytes | None] = mapped_column(LargeBinary(64), nullable=True)
+    registration_sig: Mapped[bytes | None] = mapped_column(LargeBinary(64), nullable=True)
     last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

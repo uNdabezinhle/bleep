@@ -7,7 +7,9 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.json.JSONObject
 import org.junit.Test
+import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
 import za.bleep.personal.net.AccountRequests
@@ -244,10 +246,53 @@ class ProtocolTest {
     }
 
     @Test
-    fun safetyNumberIsSymmetric() {
-        val a = ByteArray(32) { it.toByte() }
-        val b = ByteArray(32) { (31 - it).toByte() }
+    fun safetyNumberMatchesTheSharedVector() {
+        val vector = JSONObject(findVector().readText())
+        val a = party(vector.getString("seed_a_hex"), true)
+        val b = party(vector.getString("seed_b_hex"), true)
+        assertEquals(vector.getString("safety_number"), Crypto.safetyNumber(a, b))
         assertEquals(Crypto.safetyNumber(a, b), Crypto.safetyNumber(b, a))
+        val bare = Crypto.safetyNumber(
+            Crypto.SafetyParty(a.ed, a.x, null),
+            Crypto.SafetyParty(b.ed, b.x, null),
+        )
+        assertEquals(vector.getString("safety_number_no_mlkem"), bare)
+        assertFalse(bare == vector.getString("safety_number"))
+        val id = Crypto.identityFromSeed("bleep", hexToBytes(vector.getString("seed_a_hex")))
+        assertEquals(vector.getString("mailbox_id"), id.mailboxId)
+        val row = JSONObject()
+            .put("mailbox_id", id.mailboxId)
+            .put("identity_ed25519_b64", Bytes.b64e(id.edPk))
+            .put("identity_x25519_b64", Bytes.b64e(id.xPk))
+            .put("registration_sig_b64", Bytes.b64e(Crypto.sign(id.edSk, Crypto.registrationMessage(id.mailboxId, id.xPk))))
+        val checked = Crypto.verifyRelayIdentity(row)
+        assertTrue(checked.ed.contentEquals(id.edPk))
+        row.put("identity_x25519_b64", Bytes.b64e(ByteArray(32) { 9 }))
+        try {
+            Crypto.verifyRelayIdentity(row)
+            throw AssertionError("substituted x25519 key was accepted")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("identity signature"))
+        }
+    }
+
+    private fun party(seedHex: String, mlkem: Boolean): Crypto.SafetyParty {
+        val id = Crypto.identityFromSeed("bleep", hexToBytes(seedHex))
+        val kem = if (mlkem) Crypto.pqPublic(id.pqSeed) else null
+        return Crypto.SafetyParty(id.edPk, id.xPk, kem)
+    }
+
+    private fun hexToBytes(hex: String): ByteArray =
+        ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+
+    private fun findVector(): File {
+        var dir = File(System.getProperty("user.dir"))
+        repeat(6) {
+            val candidate = File(dir, "testdata/safety-v2.json")
+            if (candidate.isFile) return candidate
+            dir = dir.parentFile ?: return candidate
+        }
+        return File("testdata/safety-v2.json")
     }
 
     @Test

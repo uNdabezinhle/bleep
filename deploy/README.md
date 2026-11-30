@@ -74,7 +74,9 @@ cd /opt/bleep
 cp .env.example .env
 ```
 
-Fill `.env` from the comments in `.env.example`. New secrets per box (`openssl rand -hex 32`). `TURN_EXTERNAL_IP` is `public/private`, the two addresses of **this** VM (Oracle shows the public IP on the instance and the private IP on the VNIC). `TURN_PASS` is compiled into the web client. Changing it later means rebuilding the `web` image.
+Fill `.env` from the comments in `.env.example`. New secrets per box (`openssl rand -hex 32`). `BLEEP_TOKEN_SECRET` and `BLEEP_OPS_TOKEN` must be set and at least 32 bytes. Compose refuses to start if they are empty, and the relay refuses the old dev defaults whenever `BLEEP_ENV` is not `dev`. `TURN_EXTERNAL_IP` is `public/private`, the two addresses of **this** VM (Oracle shows the public IP on the instance and the private IP on the VNIC). `TURN_PASS` is compiled into the web client. Changing it later means rebuilding the `web` image.
+
+The relay process is not published. It trusts `X-Forwarded-For` only from the web container (`172.28.10.20`) and, on a public box, from Caddy (`172.28.10.30`). Caddy replaces a client-supplied forwarded header with the address it saw. Nginx appends its own peer, and the relay keeps the rightmost address that is not one of those two. Do not publish port 8000.
 
 Point the hostname at the VM's public IP. Then:
 

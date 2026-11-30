@@ -23,7 +23,9 @@ import {
   openForAck,
   pairSafety,
   peerFromCode,
+  peerFromRelay,
   registerOnRelay,
+  rememberMlkem,
   sendSealed,
   upsertPeer,
   type OpkHold,
@@ -36,7 +38,7 @@ import { cycleMute, nextDisappear } from "./chat/prefs";
 import { handleFromInput, peerLabel, publishedHandle, shortIdFromInput } from "./protocol/keys";
 import { iceServers } from "./calls/ice";
 import { applyLeave } from "./history/groups";
-import { foldSharedHistory, keptKey, peerKeyReady, type LooseMsg } from "./history/share";
+import { foldSharedHistory, keptKey, keptMlkem, mlkemChanged, peerKeyReady, type LooseMsg } from "./history/share";
 import { freshRecoverySeed } from "./protocol/keys";
 import { OTHER_DEVICE, conflictStep, isRatchetDump, mergeSharedDumps, x3dhChoice } from "./history/sessionLock";
 import type { SerializedRatchet } from "./protocol/ratchet";
@@ -113,7 +115,6 @@ export class Runtime {
   private pc: RTCPeerConnection | null = null;
   private localStream: MediaStream | null = null;
   private pendingOffer: RTCSessionDescriptionInit | null = null;
-  presence: Record<string, { online: boolean; lastSeen: string | null }> = {};
   private callTimer: number | null = null;
   private labelsReady = false;
   private alertPending = false;
@@ -543,11 +544,12 @@ export class Runtime {
           publishedHandle(remote.handle) || local?.handle,
           remote.displayName || local?.displayName || "",
         ),
-        verified: Boolean(local?.verified || remote.verified),
+        mlkemPk: keptMlkem(remote.mlkemPk, local?.mlkemPk),
+        verified: mlkemChanged(local?.mlkemPk, remote.mlkemPk) ? false : Boolean(local?.verified || remote.verified),
         blocked: Boolean(local?.blocked || remote.blocked),
         accepted: Boolean(local?.accepted || remote.accepted),
         region: remote.region || local?.region || "ZA-JHB",
-        safetyChanged: local?.safetyChanged,
+        safetyChanged: local?.safetyChanged || mlkemChanged(local?.mlkemPk, remote.mlkemPk),
         lastSafety: local?.lastSafety,
         avatarId: "avatarId" in remote ? remote.avatarId || undefined : local?.avatarId,
       };
@@ -795,16 +797,6 @@ export class Runtime {
     return run;
   }
 
-  private async refreshPresence(): Promise<void> {
-    if (!this.token || !this.snap) return;
-    const ids = Object.values(this.snap.peers).filter((p) => p.accepted).map((p) => p.mailboxId).slice(0, 30);
-    if (!ids.length) return;
-    const body = (await api.presence(this.token, ids)) as { items: { mailbox_id: string; online: boolean; last_seen: string | null }[] };
-    const next: Runtime["presence"] = {};
-    for (const row of body.items ?? []) next[row.mailbox_id] = { online: row.online, lastSeen: row.last_seen };
-    this.presence = next;
-  }
-
   async enablePush(): Promise<string> {
     if (!this.token) return "Open Bleep first.";
     if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
@@ -857,12 +849,25 @@ export class Runtime {
     this.bump();
   }
 
+  private async pullMail(): Promise<{ id: string; blob_b64: string }[]> {
+    if (!this.token) return [];
+    const out: { id: string; blob_b64: string }[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 8; page++) {
+      const got = await api.fetch(this.token, cursor);
+      out.push(...(got.items ?? []));
+      if (!got.nextCursor || !got.items?.length) break;
+      cursor = got.nextCursor;
+    }
+    return out;
+  }
+
   private async pollBody(): Promise<void> {
     if (!this.token || !this.snap || this.locked) return;
     try {
       await this.flushLater();
       this.alertPending = false;
-      const items = (await api.fetch(this.token)) as { id: string; blob_b64: string }[];
+      const items = await this.pullMail();
       const ack: string[] = [];
       for (const it of items) {
         if (!it.id) continue;
@@ -881,7 +886,9 @@ export class Runtime {
       }
       if (ack.length) {
         try {
-          await api.ackMail(this.token, ack);
+          for (let i = 0; i < ack.length; i += 50) {
+            await api.ackMail(this.token, ack.slice(i, i + 50));
+          }
           for (const id of ack) this.openedEnvelopes.delete(id);
         } catch (err) {
           if (err instanceof RegionMismatch) throw err;
@@ -891,7 +898,6 @@ export class Runtime {
         this.sessionDirty = false;
         await this.pushHistory();
       }
-      await this.refreshPresence();
       await this.liftShortIds();
       await this.flushOutbox();
       this.sweepDisappearing();
@@ -924,6 +930,7 @@ export class Runtime {
       mailboxId,
       edPk: fromEd,
       xPk: b64e(inc.fromX),
+      mlkemPk: prev?.mlkemPk,
       handle,
       displayName: peerLabel(handle, (named && !shortIdFromInput(named) ? named : prev?.displayName) || ""),
       verified: prev?.verified ?? false,
@@ -931,10 +938,11 @@ export class Runtime {
       accepted: prev?.accepted ?? false,
       region: prev?.region ?? "ZA-JHB",
     };
-    if (prev && prev.edPk && prev.edPk !== fromEd) {
+    if (prev && ((prev.edPk && prev.edPk !== fromEd) || (prev.xPk && prev.xPk !== peer.xPk))) {
       peer.safetyChanged = true;
       peer.verified = false;
     }
+    if (inc.mlkem) rememberMlkem(peer, inc.mlkem);
     upsertPeer(this.snap, peer);
     this.retitle(peer);
     if (inc.payload.id && this.alreadyHave(inc.payload.id)) return true;
@@ -1221,7 +1229,7 @@ export class Runtime {
     const short = shortIdFromInput(code);
     const named = short ? null : handleFromInput(code);
     if (short) {
-      let h: { mailbox_id: string; identity_ed25519_b64: string; identity_x25519_b64: string; short_id: string; handle?: string | null };
+      let h: Parameters<typeof peerFromRelay>[0] & { short_id: string; handle?: string | null };
       try {
         h = (await api.resolveShort(this.token, short)) as typeof h;
       } catch (e) {
@@ -1234,19 +1242,9 @@ export class Runtime {
         throw e;
       }
       const handle = publishedHandle(h.handle);
-      peer = {
-        mailboxId: h.mailbox_id,
-        edPk: h.identity_ed25519_b64,
-        xPk: h.identity_x25519_b64,
-        handle: handle || undefined,
-        displayName: peerLabel(handle, ""),
-        verified: false,
-        blocked: false,
-        accepted: false,
-        region: "ZA-JHB",
-      };
+      peer = peerFromRelay(h, peerLabel(handle, ""), handle || undefined);
     } else if (named) {
-      let h: { mailbox_id: string; identity_ed25519_b64: string; identity_x25519_b64: string; handle: string };
+      let h: Parameters<typeof peerFromRelay>[0] & { handle: string };
       try {
         h = (await api.resolveHandle(this.token, named)) as typeof h;
       } catch (e) {
@@ -1255,17 +1253,7 @@ export class Runtime {
         throw e;
       }
       const handle = publishedHandle(h.handle || named) || named;
-      peer = {
-        mailboxId: h.mailbox_id,
-        edPk: h.identity_ed25519_b64,
-        xPk: h.identity_x25519_b64,
-        handle,
-        displayName: peerLabel(handle, ""),
-        verified: false,
-        blocked: false,
-        accepted: false,
-        region: "ZA-JHB",
-      };
+      peer = peerFromRelay(h, peerLabel(handle, ""), handle);
     } else {
       try {
         peer = peerFromCode(code);
@@ -1767,7 +1755,7 @@ export class Runtime {
     if (!this.snap || !this.token) return;
     const body = text.trim();
     if (!body && !file) return;
-    if (file && file.bytes.byteLength > 3_000_000) throw new Error("Keep status files under 3 MB.");
+    if (file && file.bytes.byteLength > 512 * 1024) throw new Error("Keep status files under 512 KB.");
     let attachmentId: string | undefined;
     if (file) {
       attachmentId = crypto.randomUUID();
@@ -1803,7 +1791,7 @@ export class Runtime {
 
   async setProfilePhoto(bytes: Uint8Array, mime: string): Promise<void> {
     if (!this.snap || !this.token) return;
-    if (bytes.byteLength > 1_500_000) throw new Error("Profile photo is too large.");
+    if (bytes.byteLength > 512 * 1024) throw new Error("Profile photo is too large.");
     const id = crypto.randomUUID();
     await this.vault.putAttachment(id, bytes, mime);
     this.snap.settings.avatarId = id;
