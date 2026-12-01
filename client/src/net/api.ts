@@ -88,6 +88,14 @@ export const api = {
       headers: headers(accountToken),
       body: JSON.stringify({ current_password, new_password }),
     }),
+  createDeviceLink: (token: string, recipient_key: string) =>
+    req("/v1/accounts/device-links", { method: "POST", headers: headers(token), body: JSON.stringify({ recipient_key }) }),
+  deviceLink: (token: string, id: string) =>
+    req(`/v1/accounts/device-links/${id}`, { headers: headers(token), cache: "no-store" }),
+  approveDeviceLink: (token: string, id: string, key: string, transfer: string) =>
+    req(`/v1/accounts/device-links/${id}/${key}`, { method: "PUT", headers: headers(token), body: JSON.stringify({ transfer }) }),
+  deleteDeviceLink: (token: string, id: string) =>
+    req(`/v1/accounts/device-links/${id}`, { method: "DELETE", headers: headers(token) }),
   addDevice: (accountToken: string, body: unknown) =>
     req("/v1/accounts/devices", { method: "POST", headers: headers(accountToken), body: JSON.stringify(body) }),
   devices: (token: string) => req("/v1/accounts/devices", { headers: headers(token) }),

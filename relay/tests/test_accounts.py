@@ -27,7 +27,7 @@ def auth(token: str) -> dict:
     return {**HDR, "Authorization": f"Bearer {token}"}
 
 
-def sign_in_device(c: TestClient, account_token: str, reg: dict, label: str) -> dict:
+def sign_in_device(c: TestClient, account_token: str, reg: dict, label: str, link_id: str | None = None, status: int = 201) -> dict:
     ch = c.get("/v1/auth/challenge", headers=HDR).json()["nonce"]
     msg = b"BLEEP-AUTH-v1|" + reg["mailbox_id"].encode() + b"|" + ch.encode()
     sig = reg["_kp"]["ed_sk"].sign(msg).signature
@@ -38,11 +38,71 @@ def sign_in_device(c: TestClient, account_token: str, reg: dict, label: str) -> 
             "mailbox_id": reg["mailbox_id"],
             "nonce": ch,
             "signature_b64": b64e(sig),
+            "link_id": link_id,
         },
         headers=auth(account_token),
     )
-    assert r.status_code == 201, r.text
+    assert r.status_code == status, r.text
     return r.json()
+
+
+def test_device_link_requires_active_approval_and_is_consumed_once(monkeypatch):
+    with client() as c:
+        account = c.post("/v1/accounts", json={"email": "link@example.com", "password": "password1"}, headers=HDR).json()
+        account_token = account["account_token"]
+        other = c.post("/v1/accounts", json={"email": "other@example.com", "password": "password1"}, headers=HDR).json()
+        body = register_body()
+        kp = body.pop("_kp")
+        box = c.post("/v1/mailboxes", json=body, headers=HDR)
+        assert box.status_code == 201, box.text
+        reg = {**body, **box.json(), "_kp": kp}
+        device = sign_in_device(c, account_token, reg, "existing")
+        key = b64e(bytes(range(32)))
+        base = "/v1/accounts/device-links"
+        made = c.post(base, json={"recipient_key": key}, headers=auth(account_token))
+        assert made.status_code == 201, made.text
+        link_id = made.json()["id"]
+        path = f"{base}/{link_id}"
+        assert c.get(path, headers=auth(other["account_token"])).status_code == 404
+        assert c.get(path, headers=auth(account_token)).json() == {"transfer": None}
+        sign_in_device(c, account_token, reg, "pending", link_id, status=409)
+        transfer = {"transfer": "opaque ciphertext"}
+        assert c.put(f"{path}/{key}", json=transfer, headers=auth(account_token)).status_code == 401
+        headers = auth(device["token"])
+        assert c.put(f"{path}/wrong-key", json=transfer, headers=headers).status_code == 409
+        assert c.put(f"{path}/{key}", json=transfer, headers=headers).status_code == 204
+        assert c.put(f"{path}/{key}", json=transfer, headers=headers).status_code == 409
+        assert c.get(path, headers=auth(account_token)).json() == transfer
+        linked = sign_in_device(c, account_token, reg, "new", link_id)
+        assert linked["device_id"] != device["device_id"]
+        assert c.get(path, headers=auth(account_token)).status_code == 404
+        sign_in_device(c, account_token, reg, "replay", link_id, status=409)
+
+        def new_link() -> str:
+            row = c.post(base, json={"recipient_key": key}, headers=auth(account_token))
+            assert row.status_code == 201, row.text
+            return f"{base}/{row.json()['id']}"
+
+        cancelled = new_link()
+        assert c.delete(cancelled, headers=auth(other["account_token"])).status_code == 204
+        assert c.get(cancelled, headers=auth(account_token)).status_code == 200
+        assert c.delete(cancelled, headers=auth(account_token)).status_code == 204
+        assert c.put(f"{cancelled}/{key}", json=transfer, headers=headers).status_code == 409
+
+        expired = new_link()
+        from datetime import timedelta
+        from app import accounts as account_routes
+
+        future = account_routes.utcnow() + timedelta(minutes=6)
+        with monkeypatch.context() as patch:
+            patch.setattr(account_routes, "utcnow", lambda: future)
+            assert c.get(expired, headers=auth(account_token)).status_code == 404
+            assert c.put(f"{expired}/{key}", json=transfer, headers=headers).status_code == 409
+
+        pending = new_link()
+        revoke = c.post(f"/v1/accounts/devices/{device['device_id']}/revoke", headers=auth(linked["token"]))
+        assert revoke.status_code == 200, revoke.text
+        assert c.put(f"{pending}/{key}", json=transfer, headers=headers).status_code == 401
 
 
 def test_signup_login_and_legacy_mailbox():

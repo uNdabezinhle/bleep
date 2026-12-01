@@ -91,6 +91,13 @@ class Relay(var base: String = "http://10.0.2.2:8090") {
 
     fun createLogin(body: JSONObject): JSONObject = req("POST", "/v1/accounts", body)
     fun loginAccount(body: JSONObject): JSONObject = req("POST", "/v1/accounts/login", body)
+    fun createDeviceLink(token: String, key: String): JSONObject =
+        req("POST", "/v1/accounts/device-links", JSONObject().put("recipient_key", key), token)
+    fun deviceLink(token: String, id: String): JSONObject = req("GET", "/v1/accounts/device-links/$id", token = token)
+    fun approveDeviceLink(token: String, id: String, key: String, transfer: String): JSONObject =
+        req("PUT", "/v1/accounts/device-links/$id/$key", JSONObject().put("transfer", transfer), token)
+    fun cancelDeviceLink(token: String, id: String): JSONObject =
+        req("DELETE", "/v1/accounts/device-links/$id", token = token)
     fun recover(email: String): JSONObject = req("POST", "/v1/accounts/recover", JSONObject(AccountRequests.recover(email)))
     fun recoverComplete(token: String, password: String): JSONObject =
         req("POST", "/v1/accounts/recover/complete", JSONObject(AccountRequests.recoverComplete(token, password)))

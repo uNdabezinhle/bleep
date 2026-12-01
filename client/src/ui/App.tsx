@@ -6,7 +6,8 @@ import { rt } from "./instance";
 import { disappearAction, disappearPhrase, muteAction, replySnippet } from "../chat/prefs";
 import { clockOfMinutes, minutesOfClock, tally } from "../special/features";
 import { unlockAlert } from "../special/alertSound";
-import { bleepCode, formatShortId, freshRecoverySeed } from "../protocol/keys";
+import { bleepCode, formatShortId, freshRecoverySeed, freshX } from "../protocol/keys";
+import { b64e } from "../protocol/bytes";
 import { pairSafety } from "../session/session";
 import { navigate } from "../site/router";
 import { profileName } from "../store/vault";
@@ -457,6 +458,10 @@ function RegisterFlow({
     }).catch((ex) => setErr((ex as Error).message));
   }, [confirmToken]);
 
+  if (signInAccount?.mailbox_id) {
+    return <LinkDevice account={signInAccount} onDone={onDone} onCancel={() => setSignInAccount(null)} />;
+  }
+
   return (
     <div className="screen invite-screen">
       <div className={mode === "signin" ? "signin-panel" : "invite"}>
@@ -481,9 +486,6 @@ function RegisterFlow({
                 if (!signInAccount) {
                   const account = await rt.authenticateSignIn(email, password);
                   setPassword("");
-                  if (account.mailbox_id) {
-                    throw new Error("This account already has a mailbox. There is no recovery code, so this device cannot open it.");
-                  }
                   setSignInAccount(account);
                   return;
                 }
@@ -1687,10 +1689,168 @@ function SettingsPane({ slide, onSlide, onErased }: { slide: number; onSlide: (i
   );
 }
 
+function LinkDevice({ account, onDone, onCancel }: {
+  account: Awaited<ReturnType<typeof rt.authenticateSignIn>>;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
+  const [qr, setQr] = useState("");
+  const [code, setCode] = useState("");
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [backup, setBackup] = useState<File | null>(null);
+  const [passphrase, setPassphrase] = useState("");
+  const [approved, setApproved] = useState<{
+    link: { id: string; mailbox: string; key: string };
+    secret: Uint8Array; identityKey: string; transfer: string;
+  } | null>(null);
+  useEffect(() => {
+    let stopped = false;
+    let id: string | undefined;
+    let timer: number | undefined;
+    const discard = () => { if (id) void api.deleteDeviceLink(account.account_token, id).catch(() => {}); };
+    const run = async () => {
+      const pair = freshX();
+      const key = b64e(pair.pk);
+      const created = await api.createDeviceLink(account.account_token, key) as { id: string; mailbox_id: string; identity_key: string };
+      id = created.id;
+      if (stopped) { discard(); return; }
+      const link = { id, mailbox: created.mailbox_id, key };
+      const value = `BLEEP-LINK1:${id}:${link.mailbox}:${key}`;
+      const image = await QRCode.toDataURL(value);
+      if (stopped) return;
+      setQr(image);
+      setCode(value);
+      const poll = async () => {
+        const result = await api.deviceLink(account.account_token, link.id) as { transfer: string | null };
+        if (stopped) return;
+        if (result.transfer) setApproved({ link, secret: pair.sk, identityKey: created.identity_key, transfer: result.transfer });
+        else timer = window.setTimeout(() => void poll().catch(fail), 2000);
+      };
+      await poll();
+    };
+    const fail = (reason: Error) => { if (!stopped) setError(reason.message); };
+    void run().catch(fail);
+    return () => { stopped = true; window.clearTimeout(timer); discard(); };
+  }, [account, retry]);
+  return (
+    <div className="screen invite-screen">
+      <div className="signin-panel card">
+        <h1>{approved ? "Set a vault PIN" : "Link this device"}</h1>
+        {approved ? (
+          <form onSubmit={async (e) => {
+            e.preventDefault();
+            setBusy(true);
+            setError("");
+            try {
+              await rt.finishLinkedSignIn(account, pin, approved.link, approved.secret, approved.identityKey, approved.transfer);
+              onDone();
+            } catch (ex) {
+              setError((ex as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}>
+            <label>Vault PIN <input type="password" value={pin} minLength={4} required onChange={(e) => setPin(e.target.value)} /></label>
+            <button className="primary" disabled={busy}>Open chats</button>
+          </form>
+        ) : (
+          <>
+            <p>On an unlocked Bleep device, go to You → Devices → Link a device.</p>
+            {qr && <img src={qr} alt="Device pairing QR code" width={220} height={220} />}
+            {code && <button type="button" className="ghost" onClick={() => void navigator.clipboard.writeText(code).catch(() => setError("Could not copy the link code."))}>Copy link code</button>}
+            <details>
+              <summary>Use an encrypted export</summary>
+              <form onSubmit={async (e) => {
+                e.preventDefault();
+                if (!backup || busy) return;
+                setBusy(true);
+                setError("");
+                try {
+                  await rt.finishSignInFromExport(account, await backup.text(), passphrase, pin);
+                  onDone();
+                } catch (ex) {
+                  setError((ex as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}>
+                <label>Encrypted export <input type="file" accept="application/json,.json" required onChange={(e) => setBackup(e.target.files?.[0] ?? null)} /></label>
+                <label>Export passphrase <input type="password" value={passphrase} required onChange={(e) => setPassphrase(e.target.value)} /></label>
+                <label>New vault PIN <input type="password" value={pin} minLength={4} required onChange={(e) => setPin(e.target.value)} /></label>
+                <button className="ghost" disabled={busy}>Open shared chats</button>
+              </form>
+            </details>
+            <p className="note">Without an enrolled device or an encrypted export, your existing chats cannot be opened here.</p>
+          </>
+        )}
+        {error && <p role="alert">{error}</p>}
+        {error && <button type="button" className="ghost" disabled={busy} onClick={() => { setError(""); setQr(""); setCode(""); setApproved(null); setRetry(retry + 1); }}>New link</button>}
+        <button type="button" className="ghost" disabled={busy} onClick={onCancel}>Back to sign in</button>
+      </div>
+    </div>
+  );
+}
+
+function LinkQrCamera({ onRead }: { onRead: (code: string) => void }) {
+  const video = useRef<HTMLVideoElement>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let stopped = false;
+    let stream: MediaStream | undefined;
+    let timer: number | undefined;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    void (async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+        const view = video.current;
+        if (stopped || !view || !ctx) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        view.srcObject = stream;
+        await view.play();
+        if (stopped) return;
+        timer = window.setInterval(() => {
+          if (view.readyState < 2 || !view.videoWidth) return;
+          const scale = Math.min(1, 640 / view.videoWidth);
+          canvas.width = Math.max(1, Math.round(view.videoWidth * scale));
+          canvas.height = Math.max(1, Math.round(view.videoHeight * scale));
+          ctx.drawImage(view, 0, 0, canvas.width, canvas.height);
+          const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const qr = jsQR(image.data, image.width, image.height);
+          if (qr?.data.startsWith("BLEEP-LINK1:")) onRead(qr.data);
+        }, 450);
+      } catch {
+        stream?.getTracks().forEach((track) => track.stop());
+        if (!stopped) setError("Camera unavailable. Use a QR image or paste the link code.");
+      }
+    })();
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      stream?.getTracks().forEach((track) => track.stop());
+    };
+  }, [onRead]);
+  return error ? <p role="alert">{error}</p> : <video ref={video} width="240" style={{ maxWidth: "100%" }} muted playsInline />;
+}
+
 function AccountDevices() {
   const [rows, setRows] = useState<{ device_id: string; label: string; created_band: string; revoked: boolean; erase_requested: boolean; this_device: boolean }[]>([]);
   const [note, setNote] = useState("");
   const [err, setErr] = useState("");
+  const [linkCode, setLinkCode] = useState("");
+  const [linkPin, setLinkPin] = useState("");
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [linkCamera, setLinkCamera] = useState(false);
+  const readLink = useMemo(() => (code: string) => {
+    setLinkCode(code);
+    setLinkCamera(false);
+    setErr("");
+  }, []);
   const load = () => {
     void rt.listDevices().then(setRows).catch((e) => setErr((e as Error).message));
   };
@@ -1698,6 +1858,56 @@ function AccountDevices() {
   return (
     <section id="device-list">
       <h3>Devices</h3>
+      <details onToggle={(e) => { if (!e.currentTarget.open) setLinkCamera(false); }}>
+        <summary>Link a device</summary>
+        <form onSubmit={async (e) => {
+          e.preventDefault();
+          setErr("");
+          setNote("");
+          setLinkBusy(true);
+          try {
+            await rt.approveLink(linkCode, linkPin);
+            setLinkCode("");
+            setNote("Device approved. Continue on the new device.");
+          } catch (ex) {
+            setErr((ex as Error).message);
+          } finally {
+            setLinkPin("");
+            setLinkBusy(false);
+          }
+        }}>
+          <label>Link code <input value={linkCode} required onChange={(e) => setLinkCode(e.target.value)} /></label>
+          <button type="button" className="ghost" onClick={() => setLinkCamera(!linkCamera)}>{linkCamera ? "Close camera" : "Scan QR code"}</button>
+          {linkCamera && <LinkQrCamera onRead={readLink} />}
+          <label>Read QR image <input type="file" accept="image/*" onChange={async (e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            try {
+              const image = await createImageBitmap(file);
+              try {
+                const canvas = document.createElement("canvas");
+                const scale = Math.min(1, 1600 / Math.max(image.width, image.height));
+                canvas.width = Math.max(1, Math.round(image.width * scale));
+                canvas.height = Math.max(1, Math.round(image.height * scale));
+                const ctx = canvas.getContext("2d");
+                if (!ctx) throw new Error();
+                ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+                const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                const qr = jsQR(pixels.data, pixels.width, pixels.height);
+                if (!qr) throw new Error();
+                setLinkCode(qr.data);
+                setErr("");
+              } finally {
+                image.close();
+              }
+            } catch {
+              setErr("Could not read the QR image. Paste the link code instead.");
+            }
+          }} /></label>
+          <label>Vault PIN <input type="password" value={linkPin} required onChange={(e) => setLinkPin(e.target.value)} /></label>
+          <button className="ghost" disabled={linkBusy}>Approve device</button>
+        </form>
+      </details>
       <p className="note">Signed in as {rt.snap?.settings.accountEmail}. Erase marks that device. The wipe runs the next time it contacts this box. A device that never comes back keeps its local files.</p>
       <p className="note">Thread text is one sealed blob. File bytes are separate sealed rows. A Chamber uses its own PIN and is not inside that blob.</p>
       {rows.map((d) => (

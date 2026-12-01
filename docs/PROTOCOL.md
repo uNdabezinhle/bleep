@@ -208,3 +208,10 @@ Chamber and Guardian are client modes. A Chamber is a fresh keypair + mailbox
 id the client chose and does not mark mailboxes as Chambers. Guardian runs on
 the composer buffer before `seal()` and on inbound plaintext after decrypt. It
 never phones home.
+## Device linking
+
+After account sign-in, a new device can request a five-minute link for its existing mailbox. Its QR contains the request ID, mailbox ID, and a freshly generated X25519 public key. An active device on that account must explicitly approve the request after verifying its local vault PIN.
+
+The approving device sends a signed, ChaCha20-Poly1305 encrypted transfer containing the identity seed, display name, and available mailbox prekeys. The key derives from ephemeral X25519 and HKDF-SHA256. The request ID, mailbox, recipient and sender keys, and nonce are authenticated using the UTF-8 string `BLEEP-LINK1:<id>:<mailbox>:<recipient-key>:<sender-key>:<nonce>`. The Ed25519 signature covers that string followed by a colon and the base64url ciphertext. The transfer consists of the sender key, nonce, ciphertext, and signature, encoded as unpadded base64url and joined with dots.
+
+The new device verifies the transfer against the relay-provided mailbox signing key and checks that the decrypted seed derives the same signing key and mailbox. Enrollment consumes the approved request and issues a separate device credential. The new device retrieves available shared history through the existing sealed history API. The pairing transfer does not contain Chamber data or device credentials.

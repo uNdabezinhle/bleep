@@ -269,6 +269,7 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
     var err by remember { mutableStateOf(errIn) }
     var notice by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var pendingLink by remember { mutableStateOf<Session.PendingLink?>(null) }
     val scope = rememberCoroutineScope()
     val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
     LaunchedEffect(activity?.intent?.data) {
@@ -289,6 +290,10 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             }
         }
     }
+    pendingLink?.let { link ->
+        AndroidLinkPane(session, link, onOpen) { pendingLink = null }
+        return
+    }
     Column(
         Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -302,7 +307,7 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             color = TextC,
             fontSize = 26.sp,
         )
-        Text("The key is made on this phone. There is no recovery code. A new sign-in cannot open a mailbox that already exists.", color = Mute)
+        Text("To open existing chats on this phone, link it from a device where Bleep is already open.", color = Mute)
         if (mode != "reset") {
             Row {
                 TextButton(onClick = { mode = "signin" }) {
@@ -313,7 +318,7 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
                 }
             }
         }
-        if (mode != "reset") Field("Email", email) { email = it }
+        if (mode != "reset") Field(if (mode == "signin") "Email or username" else "Email", email) { email = it }
         Field(if (mode == "reset") "New password" else "Password", password, password = true) { password = it }
         if (mode == "create") {
             Field("Password again", again, password = true) { again = it }
@@ -347,14 +352,17 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             session.relayBase(url)
             scope.launch {
                 try {
-                    withContext(Dispatchers.IO) {
+                    val link = withContext(Dispatchers.IO) {
                         when (mode) {
-                            "reset" -> session.completeReset(resetToken, password)
+                            "reset" -> { session.completeReset(resetToken, password); null }
                             "signin" -> session.signIn(email, password)
-                            else -> session.signUp(email, password, name, Crypto.freshRecoverySeed())
+                            else -> { session.signUp(email, password, name, Crypto.freshRecoverySeed()); null }
                         }
                     }
-                    if (mode == "reset") {
+                    if (link != null) {
+                        password = ""
+                        pendingLink = link
+                    } else if (mode == "reset") {
                         notice = "Password updated. The mailbox stays on the phone that already holds it."
                         mode = "signin"
                     } else if (mode == "create" && !session.ready) {
@@ -386,6 +394,95 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             }
         }) { Text("Forgot password", color = Mute) }
         if (mode != "reset") TextButton(onClick = { mode = "reset" }) { Text("I have a reset token", color = Mute) }
+    }
+}
+
+@Composable
+private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen: (String) -> Unit, onCancel: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val qr = remember(link) { qrBitmap(link.code.toString()) }
+    var transfer by remember(link) { mutableStateOf<String?>(null) }
+    var pin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var showBackup by remember { mutableStateOf(false) }
+    var passphrase by remember { mutableStateOf("") }
+    val app = context.applicationContext as BleepApp
+    val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            busy = true
+            try {
+                withContext(Dispatchers.IO) {
+                    val text = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: error("Could not read the export.")
+                    session.finishLinkFromExport(link, app.vault.importBytes(passphrase, text))
+                }
+                onOpen(pin)
+            } catch (ex: Exception) {
+                error = ex.message ?: "Could not open the export."
+            } finally {
+                busy = false
+            }
+        }
+    }
+    LaunchedEffect(link) {
+        try {
+            while (transfer == null) {
+                transfer = withContext(Dispatchers.IO) { session.readLink(link) }
+                if (transfer == null) delay(2000)
+            }
+        } catch (ex: kotlinx.coroutines.CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            error = ex.message ?: "Could not load the device link."
+        }
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(if (transfer == null) "Link this device" else "Set a vault PIN", color = TextC, fontSize = 26.sp)
+        if (transfer == null) {
+            Text("On an unlocked Bleep device, go to You → Link a device.", color = Mute)
+            Image(qr.asImageBitmap(), "Device pairing QR code", Modifier.size(220.dp))
+            TextButton(onClick = {
+                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Bleep device link", link.code.toString()))
+            }) { Text("Copy link code", color = Amber) }
+            TextButton(onClick = { showBackup = !showBackup }) { Text("Use an encrypted export", color = Amber) }
+            if (showBackup) {
+                Field("Export passphrase", passphrase, password = true) { passphrase = it }
+                Field("New vault PIN", pin, password = true) { pin = it }
+                TextButton(enabled = !busy && pin.length >= 4 && passphrase.isNotBlank(), onClick = {
+                    openBackup.launch(arrayOf("application/json"))
+                }) { Text("Choose encrypted export", color = Amber) }
+            }
+        } else {
+            Field("Vault PIN", pin, password = true) { pin = it }
+            AmberButton("Open chats") {
+                val sealed = transfer ?: return@AmberButton
+                if (busy || pin.length < 4) {
+                    if (!busy) error = "PIN should be 4 characters or more."
+                    return@AmberButton
+                }
+                busy = true
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) { session.finishLink(link, sealed) }
+                        onOpen(pin)
+                    } catch (ex: Exception) {
+                        error = ex.message ?: "Could not link this device."
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        }
+        if (error.isNotBlank()) Text(error, color = Bad)
+        TextButton(enabled = !busy, onClick = {
+            scope.launch {
+                withContext(Dispatchers.IO) { runCatching { session.cancelLink(link) } }
+                onCancel()
+            }
+        }) { Text("Back to sign in", color = Amber) }
     }
 }
 
@@ -545,6 +642,7 @@ fun MePane(session: Session, bump: () -> Unit, onPin: (String) -> Unit, onErased
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(session.id.displayName, color = TextC, fontSize = 22.sp)
+        ApproveAndroidLink(session)
         JpegFace(session.avatarB64, 96)
         Text("This photo is sealed to people you accepted. There is no public photo.", color = Mute, fontSize = 12.sp)
         TextButton(onClick = { photo.launch("image/*") }) { Text("Choose profile photo", color = Amber) }
@@ -1960,6 +2058,91 @@ fun lockLabel(sec: Int): String = when (sec) {
     900 -> "15 minutes"
     3600 -> "1 hour"
     else -> "$sec seconds"
+}
+
+@Composable
+private fun ApproveAndroidLink(session: Session) {
+    val app = androidx.compose.ui.platform.LocalContext.current.applicationContext as BleepApp
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val takeQr = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+        if (bitmap != null) scope.launch {
+            try {
+                code = withContext(Dispatchers.Default) { decodeLinkQr(bitmap) }
+                note = ""
+            } catch (_: Exception) {
+                note = "Could not read the QR code. Try again or paste the link code."
+            }
+        }
+    }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            runCatching { takeQr.launch(null) }.onFailure { note = "No camera app is available." }
+        } else {
+            note = "Camera unavailable. Use a QR image or paste the link code."
+        }
+    }
+    val readQr = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) scope.launch {
+            try {
+                code = withContext(Dispatchers.IO) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                    require(bounds.outWidth > 0 && bounds.outHeight > 0)
+                    var sample = 1
+                    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+                    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val bitmap = app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+                        ?: error("Could not read the QR image.")
+                    decodeLinkQr(bitmap)
+                }
+                note = ""
+            } catch (_: Exception) {
+                note = "Could not read the QR image. Paste the link code instead."
+            }
+        }
+    }
+    TextButton(onClick = { expanded = !expanded; pin = "" }) { Text("Link a device", color = Amber) }
+    if (expanded) {
+        Field("Link code", code) { code = it }
+        TextButton(onClick = { camera.launch(Manifest.permission.CAMERA) }) { Text("Scan QR code", color = Amber) }
+        TextButton(onClick = { readQr.launch("image/*") }) { Text("Read QR image", color = Amber) }
+        Field("Vault PIN", pin, password = true) { pin = it }
+        TextButton(enabled = !busy && pin.isNotBlank() && code.isNotBlank(), onClick = {
+            val enteredPin = pin
+            val enteredCode = code
+            pin = ""
+            busy = true
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        check(runCatching { app.vault.load(enteredPin) }.isSuccess) { "Could not verify your vault PIN." }
+                        session.approveLink(enteredCode)
+                    }
+                    code = ""
+                    note = "Device approved. Continue on the new device."
+                } catch (ex: Exception) {
+                    note = ex.message ?: "Could not approve the device."
+                } finally {
+                    busy = false
+                }
+            }
+        }) { Text("Approve device", color = Amber) }
+    }
+    if (note.isNotBlank()) Text(note, color = Mute)
+}
+
+private fun decodeLinkQr(bitmap: Bitmap): String {
+    val pixels = IntArray(bitmap.width * bitmap.height)
+    bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+    val source = com.google.zxing.RGBLuminanceSource(bitmap.width, bitmap.height, pixels)
+    val binary = com.google.zxing.BinaryBitmap(com.google.zxing.common.HybridBinarizer(source))
+    val text = com.google.zxing.qrcode.QRCodeReader().decode(binary).text
+    return za.bleep.personal.protocol.DeviceLinkCode.parse(text).toString()
 }
 
 @Composable

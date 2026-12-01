@@ -3,7 +3,7 @@ import logging
 from sqlalchemy import delete, select
 
 from .db import SessionLocal
-from .models import Envelope, Mailbox
+from .models import DeviceLink, Envelope, Mailbox
 from .util import utcnow
 
 log = logging.getLogger("bleep.ttl")
@@ -12,10 +12,15 @@ log = logging.getLogger("bleep.ttl")
 async def sweep_once() -> int:
     now = utcnow()
     async with SessionLocal() as session:
+        expired_link = await session.scalar(select(DeviceLink.id).where(DeviceLink.expires_at <= now).limit(1))
         rows = (
             await session.execute(select(Envelope).where(Envelope.expires_at <= now))
         ).scalars().all()
+        if expired_link is not None:
+            await session.execute(delete(DeviceLink).where(DeviceLink.expires_at <= now))
         if not rows:
+            if expired_link is not None:
+                await session.commit()
             return 0
         by_dest: dict[str, int] = {}
         ids = []

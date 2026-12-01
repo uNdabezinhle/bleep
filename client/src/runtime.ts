@@ -1,4 +1,5 @@
 import { asAB, b64d, b64e, fromUtf8, utf8 } from "./protocol/bytes";
+import { openDeviceLink, parseDeviceLink, sealDeviceLink, type LinkCode } from "./protocol/deviceLink";
 import {
   aeadDecrypt,
   aeadEncrypt,
@@ -207,6 +208,32 @@ export class Runtime {
     await this.enroll(identityFromSeed("me", seed), account.account_token, account.email, seed, pin, true);
   }
 
+  async finishLinkedSignIn(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, pin: string, link: LinkCode, secret: Uint8Array, identityKey: string, transfer: string) {
+    if (account.mailbox_id !== link.mailbox) throw new Error("This pairing request belongs to a different account.");
+    const { seed, identity, prekeys } = openDeviceLink(link, secret, identityKey, transfer);
+    await this.enroll(identity, account.account_token, account.email, seed, pin, false, link.id, prekeys);
+  }
+
+  async approveLink(code: string, pin: string) {
+    const link = parseDeviceLink(code);
+    const snap = this.snap;
+    const token = this.token;
+    const seed = snap?.settings.recoverySeed;
+    if (!snap || !token || !seed || this.locked) throw new Error("Open your vault before linking.");
+    await this.vault.verifyPin(pin);
+    if (this.locked || this.snap !== snap || this.token !== token) throw new Error("Open your vault before linking.");
+    await api.approveDeviceLink(token, link.id, link.key, sealDeviceLink(link, snap.identity, b64d(seed), snap.prekeys));
+  }
+
+  async finishSignInFromExport(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, file: string, passphrase: string, pin: string) {
+    const backup = await this.vault.importBlob(file, passphrase);
+    const seed = b64d(backup.settings.recoverySeed ?? "");
+    if (seed.length !== 16) throw new Error("This export does not contain a vault key.");
+    const id = identityFromSeed(backup.identity.displayName, seed);
+    if (id.mailboxId !== account.mailbox_id) throw new Error("This export belongs to a different account.");
+    await this.enroll(id, account.account_token, account.email, seed, pin, false, undefined, backup.prekeys);
+  }
+
   private async enroll(
     id: Identity,
     accountToken: string,
@@ -214,10 +241,13 @@ export class Runtime {
     seed: Uint8Array,
     pin: string,
     fresh: boolean,
+    linkId?: string,
+    linkedPrekeys?: VaultSnapshot["prekeys"],
   ): Promise<void> {
     const { spk, opks } = makePrekeys(20);
     const snap = emptySnapshot(id);
     if (fresh) snap.prekeys = storeHolds(spk, opks);
+    if (linkedPrekeys) snap.prekeys = linkedPrekeys;
     if (fresh) {
       const reg = await registerOnRelay(id, spk, opks);
       if (reg.short_id) snap.settings.shortId = reg.short_id;
@@ -229,6 +259,7 @@ export class Runtime {
       mailbox_id: id.mailboxId,
       nonce: ch.nonce,
       signature_b64: sig,
+      link_id: linkId,
     })) as { device_id: string; device_credential: string; token: string; short_id?: string; handle?: string | null };
     if (dev.short_id) snap.settings.shortId = dev.short_id;
     if (dev.handle) snap.settings.handle = dev.handle;
@@ -237,12 +268,14 @@ export class Runtime {
     snap.settings.deviceCredential = dev.device_credential;
     snap.settings.accountEmail = email.trim().toLowerCase();
     snap.settings.historyGeneration = 0;
+    await this.vault.create(pin, snap);
     this.token = dev.token;
     this.snap = snap;
     this.locked = false;
     this.regionOk = true;
-    if (!fresh) await this.pullHistory();
-    await this.vault.create(pin, this.snap);
+    if (!fresh) await this.pullHistory().catch(() => {
+      // The saved device can retry shared-history sync on its next poll.
+    });
     this.connectWake();
     this.armIdle();
     this.bump();

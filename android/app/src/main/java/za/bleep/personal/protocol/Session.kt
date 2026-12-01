@@ -183,18 +183,82 @@ class Session(private val relay: Relay) {
         return lastDetail
     }
 
-    fun signIn(email: String, password: String) {
+    class PendingLink(val token: String, val email: String, val code: DeviceLinkCode, val secret: ByteArray, val identityKey: String)
+
+    fun signIn(email: String, password: String): PendingLink? {
         val account = relay.loginAccount(JSONObject(AccountRequests.login(email, password)))
         check(account.optBoolean("email_confirmed")) { "Confirm your email before opening the vault." }
+        val canonicalEmail = account.optString("email", email).trim().lowercase()
+        val accountToken = account.getString("account_token")
+        if (!account.isNull("mailbox_id")) {
+            val pair = Crypto.freshX()
+            val key = Bytes.b64e(pair.pk)
+            val request = relay.createDeviceLink(accountToken, key)
+            val code = DeviceLinkCode(request.getString("id"), request.getString("mailbox_id"), key)
+            check(code.mailbox == account.getString("mailbox_id")) { "Pairing request does not match this account." }
+            return PendingLink(accountToken, canonicalEmail, code, pair.sk, request.getString("identity_key"))
+        }
         val fresh = account.optBoolean("setup_pending")
-        if (!fresh) error("This account already has a mailbox. There is no recovery code, so this phone cannot open it.")
+        check(fresh) { "This account has no active mailbox." }
         val seed = Crypto.freshRecoverySeed()
         id = Crypto.identityFromSeed("me", seed)
         recoverySeed = Bytes.b64e(seed)
-        accountEmail = email.trim().lowercase()
+        accountEmail = canonicalEmail
         freshPrekeys()
         registerMailbox()
-        enrollDevice(account.getString("account_token"))
+        enrollDevice(accountToken)
+        return null
+    }
+
+    fun readLink(link: PendingLink): String? =
+        relay.deviceLink(link.token, link.code.id).let { if (it.isNull("transfer")) null else it.getString("transfer") }
+
+    fun cancelLink(link: PendingLink) { relay.cancelDeviceLink(link.token, link.code.id) }
+
+    fun finishLink(link: PendingLink, transfer: String) {
+        val contents = DeviceLinkCrypto.open(link.code, link.secret, link.identityKey, transfer)
+        enrollLinkedSeed(link, contents.seed, contents.identity, link.code.id, contents.prekeys)
+    }
+
+    fun finishLinkFromExport(link: PendingLink, backup: JSONObject) {
+        val seed = Bytes.b64d(backup.optString("recoverySeed"))
+        require(seed.size == 16) { "This export does not contain a vault key." }
+        val identity = Crypto.identityFromSeed(backup.optString("displayName", "me"), seed)
+        enrollLinkedSeed(link, seed, identity, null, linkPrekeys(backup))
+        runCatching { cancelLink(link) }
+    }
+
+    private fun enrollLinkedSeed(link: PendingLink, seed: ByteArray, identity: Identity, linkId: String?, prekeys: JSONObject?) {
+        require(identity.mailboxId == link.code.mailbox) { "This key belongs to a different account." }
+        id = identity
+        recoverySeed = Bytes.b64e(seed)
+        accountEmail = link.email
+        freshPrekeys()
+        prekeys?.let {
+            val signed = it.getJSONObject("spk")
+            spk = XPair(Bytes.b64d(signed.getString("sk")), Bytes.b64d(signed.getString("pk")))
+            val keys = it.getJSONArray("opks")
+            opks.clear()
+            for (index in 0 until keys.length()) {
+                val key = keys.getJSONObject(index)
+                opks += key.getInt("id") to XPair(Bytes.b64d(key.getString("sk")), Bytes.b64d(key.getString("pk")))
+            }
+        }
+        enrollDevice(link.token, linkId)
+        runCatching { pullHistory() }
+    }
+
+    fun approveLink(value: String) {
+        val code = DeviceLinkCode.parse(value)
+        val seed = recoverySeed ?: error("This vault cannot link a device.")
+        relay.approveDeviceLink(token, code.id, code.key, DeviceLinkCrypto.seal(code, id, Bytes.b64d(seed), linkPrekeys(androidPocket())))
+    }
+
+    private fun linkPrekeys(source: JSONObject): JSONObject? {
+        if (!source.has("spkSk") || !source.has("spkPk")) return null
+        return JSONObject()
+            .put("spk", JSONObject().put("id", 1).put("sk", source.getString("spkSk")).put("pk", source.getString("spkPk")))
+            .put("opks", source.optJSONArray("opks") ?: org.json.JSONArray())
     }
 
     private fun freshPrekeys() {
@@ -231,13 +295,13 @@ class Session(private val relay: Relay) {
         handle = res.optString("handle").ifBlank { handle }
     }
 
-    private fun enrollDevice(accountToken: String) {
+    private fun enrollDevice(accountToken: String, linkId: String? = null) {
         val ch = relay.challenge()
         val nonce = ch.getString("nonce")
         val sig = Crypto.sign(id.edSk, Crypto.authMessage(id.mailboxId, nonce))
         val dev = relay.addDevice(
             accountToken,
-            JSONObject(AccountRequests.device("android", id.mailboxId, nonce, Bytes.b64e(sig))),
+            JSONObject(AccountRequests.device("android", id.mailboxId, nonce, Bytes.b64e(sig))).put("link_id", linkId),
         )
         deviceId = dev.getString("device_id")
         deviceCredential = dev.getString("device_credential")

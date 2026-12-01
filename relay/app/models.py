@@ -90,6 +90,17 @@ class Device(Base):
     erase_requested: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class DeviceLink(Base):
+    __tablename__ = "device_links"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+    mailbox_id: Mapped[str] = mapped_column(String(64))
+    recipient_key: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    transfer: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class HistoryBlob(Base):
     """Sealed account history. Ciphertext only. No thread table."""
 

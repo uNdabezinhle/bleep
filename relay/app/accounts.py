@@ -24,7 +24,7 @@ from .b64 import b64d, b64e
 from .config import settings
 from .crypto import auth_message, verify_ed25519
 from .db import get_session
-from .models import Account, ConfirmToken, Device, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken
+from .models import Account, ConfirmToken, Device, DeviceLink, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken
 from .rate import check
 from .util import HANDLE_RE, client_ip, hour_band, identity_fields, new_id, require_region, utcnow, valid_mailbox_id
 
@@ -49,6 +49,15 @@ class DeviceIn(BaseModel):
     mailbox_id: str
     nonce: str
     signature_b64: str
+    link_id: str | None = Field(default=None, max_length=32)
+
+
+class DeviceLinkIn(BaseModel):
+    recipient_key: str = Field(max_length=64)
+
+
+class DeviceLinkTransfer(BaseModel):
+    transfer: str = Field(min_length=1, max_length=8192)
 
 
 class PasswordIn(BaseModel):
@@ -242,6 +251,87 @@ async def login_account(
     }
 
 
+@router.post("/v1/accounts/device-links", status_code=201)
+async def create_device_link(
+    body: DeviceLinkIn,
+    account_id: str = Depends(require_account),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    check(f"device-link:{account_id}", 12, window=600)
+    try:
+        if len(b64d(body.recipient_key)) != 32 or b64e(b64d(body.recipient_key)) != body.recipient_key:
+            raise ValueError()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="invalid pairing key") from exc
+    box = await session.scalar(select(Mailbox).where(Mailbox.account_id == account_id, Mailbox.unlink_dead.is_(False)))
+    account = await session.get(Account, account_id)
+    if not box or not account or not account.email_confirmed:
+        raise HTTPException(status_code=404, detail="active mailbox required")
+    link = DeviceLink(id=new_id(16), account_id=account_id, mailbox_id=box.id,
+                      recipient_key=body.recipient_key, expires_at=utcnow() + timedelta(minutes=5))
+    session.add(link)
+    await session.commit()
+    return {"id": link.id, "mailbox_id": box.id, "identity_key": b64e(box.identity_ed25519)}
+
+
+def _active_link(link_id: str, account_id: str):
+    return (
+        DeviceLink.id == link_id,
+        DeviceLink.account_id == account_id,
+        DeviceLink.expires_at > utcnow(),
+    )
+
+
+@router.get("/v1/accounts/device-links/{link_id}")
+async def get_device_link(
+    link_id: str,
+    account_id: str = Depends(require_account),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    link = await session.scalar(select(DeviceLink).where(*_active_link(link_id, account_id)))
+    if not link:
+        raise HTTPException(status_code=404, detail="pairing request expired or cancelled")
+    return {"transfer": link.transfer}
+
+
+@router.put("/v1/accounts/device-links/{link_id}/{recipient_key}", status_code=204)
+async def approve_device_link(
+    link_id: str,
+    recipient_key: str,
+    body: DeviceLinkTransfer,
+    principal: Principal = Depends(require_mailbox),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    box = await guard_device(principal, session)
+    if not box.account_id:
+        raise HTTPException(status_code=403, detail="linked device required")
+    result = await session.execute(
+        update(DeviceLink).where(
+            *_active_link(link_id, box.account_id),
+            DeviceLink.mailbox_id == box.id,
+            DeviceLink.recipient_key == recipient_key,
+            DeviceLink.transfer.is_(None),
+        ).values(transfer=body.transfer)
+    )
+    if not result.rowcount:
+        raise HTTPException(status_code=409, detail="pairing request unavailable")
+    await session.commit()
+
+
+@router.delete("/v1/accounts/device-links/{link_id}", status_code=204)
+async def delete_device_link(
+    link_id: str,
+    account_id: str = Depends(require_account),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    await session.execute(delete(DeviceLink).where(DeviceLink.id == link_id, DeviceLink.account_id == account_id))
+    await session.commit()
+
+
 @router.post("/v1/accounts/password")
 async def change_password(
     body: PasswordIn,
@@ -291,6 +381,14 @@ async def add_device(
         raise HTTPException(status_code=401, detail="challenge expired")
     if not verify_ed25519(box.identity_ed25519, auth_message(body.mailbox_id, body.nonce), sig):
         raise HTTPException(status_code=401, detail="bad signature")
+    if body.link_id:
+        consumed = await session.execute(delete(DeviceLink).where(
+            *_active_link(body.link_id, account_id),
+            DeviceLink.mailbox_id == box.id,
+            DeviceLink.transfer.is_not(None),
+        ))
+        if not consumed.rowcount:
+            raise HTTPException(status_code=409, detail="pairing request unavailable")
     box.account_id = account_id
     credential = secrets.token_urlsafe(32)
     dev = Device(
@@ -563,6 +661,7 @@ async def close_account(
         await session.execute(delete(OneTimePrekey).where(OneTimePrekey.mailbox_id == box.id))
         await session.execute(delete(Envelope).where(Envelope.dest_mailbox_id == box.id))
     await session.execute(delete(Device).where(Device.account_id == account_id))
+    await session.execute(delete(DeviceLink).where(DeviceLink.account_id == account_id))
     await session.execute(delete(ResetToken).where(ResetToken.account_id == account_id))
     await session.execute(delete(ConfirmToken).where(ConfirmToken.account_id == account_id))
     await session.execute(delete(HistoryBlob).where(HistoryBlob.account_id == account_id))
