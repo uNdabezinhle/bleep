@@ -111,6 +111,7 @@ export function App({ path = "/app" }: { path?: string }) {
   const [, setTick] = useState(0);
   const bump = () => setTick((x) => x + 1);
   const [gate, setGate] = useState<Gate>("boot");
+  const [signInMailbox, setSignInMailbox] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("chats");
   const [listMode, setListMode] = useState<"chats" | "chambers" | "groups" | "channels">("chats");
   const [starsOnly, setStarsOnly] = useState(false);
@@ -151,20 +152,33 @@ export function App({ path = "/app" }: { path?: string }) {
   const confirmToken = new URLSearchParams(location.search).get("confirm");
   if (path === "/register" || path === "/signin" || resetToken || confirmToken) {
     if (gate === "boot") return <div className="screen"><div className="card">Opening vault…</div></div>;
+    const openApp = () => {
+      const params = new URLSearchParams(location.search);
+      params.delete("reset");
+      params.delete("confirm");
+      const q = params.toString();
+      navigate(q ? `/app?${q}` : "/app");
+      setSignInMailbox(null);
+      setGate("app");
+    };
+    if (signInMailbox) {
+      return <Lock
+        expectedMailbox={signInMailbox}
+        onDone={openApp}
+        onErased={() => { setSignInMailbox(null); setGate("setup"); }}
+        onBack={() => { setSignInMailbox(null); setErr(""); }}
+        setErr={setErr}
+        err={err}
+      />;
+    }
     return (
       <RegisterFlow
         hasVault={gate !== "setup"}
         startMode={resetToken ? "reset" : path === "/signin" ? "signin" : "create"}
         resetToken={resetToken}
         confirmToken={confirmToken}
-        onDone={() => {
-          const params = new URLSearchParams(location.search);
-          params.delete("reset");
-          params.delete("confirm");
-          const q = params.toString();
-          navigate(q ? `/app?${q}` : "/app");
-          setGate("app");
-        }}
+        onUnlock={setSignInMailbox}
+        onDone={openApp}
       />
     );
   }
@@ -432,12 +446,14 @@ function RegisterFlow({
   resetToken,
   confirmToken,
   onDone,
+  onUnlock,
 }: {
   hasVault: boolean;
   startMode: "create" | "signin" | "reset";
   resetToken: string | null;
   confirmToken: string | null;
   onDone: () => void;
+  onUnlock: (mailbox: string) => void;
 }) {
   const [mode, setMode] = useState<"create" | "signin" | "reset">(startMode);
   const [email, setEmail] = useState("");
@@ -482,10 +498,14 @@ function RegisterFlow({
                 return;
               }
               if (mode === "signin") {
-                if (hasVault) throw new Error("This browser profile already has a vault. Open Bleep, or use another ?p= profile.");
                 if (!signInAccount) {
                   const account = await rt.authenticateSignIn(email, password);
                   setPassword("");
+                  if (hasVault) {
+                    if (!account.mailbox_id) throw new Error("This browser profile already holds a vault. Use another browser profile to set up this account.");
+                    onUnlock(account.mailbox_id);
+                    return;
+                  }
                   setSignInAccount(account);
                   return;
                 }
@@ -567,7 +587,7 @@ function RegisterFlow({
               Forgot password
             </button>
           )}
-          {hasVault && mode !== "reset" && <p className="note">This browser profile already has a vault. Sign-in here needs an empty profile, such as /register?p=other.</p>}
+          {hasVault && mode === "signin" && <p className="note">After signing in, enter your PIN to open the vault on this browser.</p>}
         </form>
       </div>
     </div>
@@ -600,11 +620,15 @@ function Lock({
   onErased,
   err,
   setErr,
+  expectedMailbox,
+  onBack,
 }: {
   onDone: () => void;
   onErased: () => void;
   err: string;
   setErr: (s: string) => void;
+  expectedMailbox?: string;
+  onBack?: () => void;
 }) {
   const [pin, setPin] = useState("");
   return (
@@ -615,7 +639,7 @@ function Lock({
           e.preventDefault();
           setErr("");
           try {
-            await rt.unlock(pin);
+            await rt.unlock(pin, expectedMailbox);
             onDone();
           } catch (ex) {
             const msg = (ex as Error).message || "";
@@ -624,7 +648,7 @@ function Lock({
               onErased();
               return;
             }
-            setErr("Wrong PIN or damaged vault.");
+            setErr(msg === "This vault belongs to a different account." ? msg : "Wrong PIN or damaged vault.");
           }
         }}
       >
@@ -635,6 +659,7 @@ function Lock({
         <input type="password" value={pin} onChange={(e) => setPin(e.target.value)} autoFocus />
         {err && <p className="warn">{err}</p>}
         <button className="primary">Unlock</button>
+        {onBack && <button type="button" className="ghost" onClick={onBack}>Back to sign in</button>}
       </form>
     </div>
   );

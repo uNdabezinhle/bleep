@@ -144,8 +144,13 @@ export class Runtime {
     this.bump();
   }
 
-  async unlock(pin: string): Promise<void> {
-    this.snap = await this.vault.unlock(pin);
+  async unlock(pin: string, expectedMailbox?: string): Promise<void> {
+    const snap = await this.vault.unlock(pin);
+    if (expectedMailbox && snap.identity.mailboxId !== expectedMailbox) {
+      this.vault.lock();
+      throw new Error("This vault belongs to a different account.");
+    }
+    this.snap = snap;
     this.locked = false;
     try {
       const session = await login(this.snap.identity, this.device());
