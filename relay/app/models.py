@@ -101,6 +101,17 @@ class DeviceLink(Base):
     transfer: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class VaultBackup(Base):
+    __tablename__ = "vault_backups"
+
+    account_id: Mapped[str] = mapped_column(String(32), ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    mailbox_id: Mapped[str] = mapped_column(String(64))
+    credential_id: Mapped[str] = mapped_column(Text)
+    salt: Mapped[str] = mapped_column(String(64))
+    nonce: Mapped[str] = mapped_column(String(32))
+    ciphertext: Mapped[str] = mapped_column(Text)
+
+
 class HistoryBlob(Base):
     """Sealed account history. Ciphertext only. No thread table."""
 

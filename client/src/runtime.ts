@@ -1,5 +1,6 @@
 import { asAB, b64d, b64e, fromUtf8, utf8 } from "./protocol/bytes";
 import { openDeviceLink, parseDeviceLink, sealDeviceLink, type LinkCode } from "./protocol/deviceLink";
+import { createVerifiedVaultBackup, recoverVaultBackup, type VaultBackup } from "./protocol/vaultBackup";
 import {
   aeadDecrypt,
   aeadEncrypt,
@@ -239,6 +240,45 @@ export class Runtime {
     await this.enroll(id, account.account_token, account.email, seed, pin, false, undefined, backup.prekeys);
   }
 
+  async startFresh(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, password: string, confirmation: string, pin: string, name: string) {
+    if (!account.mailbox_id || confirmation !== "START FRESH" || pin.length < 4 || !name.trim()) {
+      throw new Error("Enter your display name, a new PIN, and the confirmation.");
+    }
+    if (await this.vault.hasVault()) throw new Error("This browser already has a vault.");
+    const seed = freshRecoverySeed();
+    await this.enroll(identityFromSeed(name.trim(), seed), account.account_token, account.email, seed, pin, true, undefined, undefined, {
+      mailbox_id: account.mailbox_id, password, confirmation,
+    });
+  }
+
+  async enablePasskeyRecovery(pin: string) {
+    const snap = this.snap;
+    const token = this.token;
+    const seed = snap?.settings.recoverySeed;
+    if (!snap || !token || !seed || this.locked) throw new Error("Open your vault before setting up recovery.");
+    await this.vault.verifyPin(pin);
+    const backup = await createVerifiedVaultBackup(snap.identity.mailboxId, {
+      seed, name: snap.identity.displayName, prekeys: snap.prekeys,
+    });
+    if (this.locked || this.snap !== snap || this.token !== token) throw new Error("Your vault locked. Unlock it and try again.");
+    const { mailbox_id: _mailbox, ...payload } = backup;
+    await api.saveVaultBackup(token, payload);
+  }
+
+  async disablePasskeyRecovery(pin: string) {
+    const token = this.token;
+    if (!token || this.locked) throw new Error("Open your vault before removing recovery.");
+    await this.vault.verifyPin(pin);
+    if (this.token !== token || this.locked) throw new Error("Your vault locked. Unlock it and try again.");
+    await api.removeVaultBackup(token);
+  }
+
+  async finishSignInWithPasskey(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, backup: VaultBackup, pin: string) {
+    if (!account.mailbox_id || pin.length < 4 || await this.vault.hasVault()) throw new Error("Use an empty browser profile and choose a new vault PIN.");
+    const { seed, identity, prekeys } = await recoverVaultBackup(backup, account.mailbox_id);
+    await this.enroll(identity, account.account_token, account.email, seed, pin, false, undefined, prekeys);
+  }
+
   private async enroll(
     id: Identity,
     accountToken: string,
@@ -248,6 +288,7 @@ export class Runtime {
     fresh: boolean,
     linkId?: string,
     linkedPrekeys?: VaultSnapshot["prekeys"],
+    freshStart?: { mailbox_id: string; password: string; confirmation: string },
   ): Promise<void> {
     const { spk, opks } = makePrekeys(20);
     const snap = emptySnapshot(id);
@@ -265,6 +306,7 @@ export class Runtime {
       nonce: ch.nonce,
       signature_b64: sig,
       link_id: linkId,
+      fresh_start: freshStart,
     })) as { device_id: string; device_credential: string; token: string; short_id?: string; handle?: string | null };
     if (dev.short_id) snap.settings.shortId = dev.short_id;
     if (dev.handle) snap.settings.handle = dev.handle;

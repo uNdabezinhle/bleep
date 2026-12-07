@@ -8,6 +8,7 @@ import { clockOfMinutes, minutesOfClock, tally } from "../special/features";
 import { unlockAlert } from "../special/alertSound";
 import { bleepCode, formatShortId, freshRecoverySeed, freshX } from "../protocol/keys";
 import { b64e } from "../protocol/bytes";
+import { canUseRecoveryPasskey, type VaultBackup } from "../protocol/vaultBackup";
 import { pairSafety } from "../session/session";
 import { navigate } from "../site/router";
 import { profileName } from "../store/vault";
@@ -1726,11 +1727,25 @@ function LinkDevice({ account, onDone, onCancel }: {
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
   const [backup, setBackup] = useState<File | null>(null);
+  const [recoveryBackup, setRecoveryBackup] = useState<VaultBackup | null>(null);
+  const [showPasskey, setShowPasskey] = useState(false);
   const [passphrase, setPassphrase] = useState("");
+  const [freshStart, setFreshStart] = useState(false);
+  const [freshName, setFreshName] = useState("");
+  const [freshPassword, setFreshPassword] = useState("");
+  const [freshConfirmation, setFreshConfirmation] = useState("");
   const [approved, setApproved] = useState<{
     link: { id: string; mailbox: string; key: string };
     secret: Uint8Array; identityKey: string; transfer: string;
   } | null>(null);
+  useEffect(() => {
+    if (!canUseRecoveryPasskey()) return;
+    let current = true;
+    void api.vaultBackup(account.account_token).then((result: { backup: VaultBackup | null }) => {
+      if (current) setRecoveryBackup(result.backup);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [account]);
   useEffect(() => {
     let stopped = false;
     let id: string | undefined;
@@ -1763,8 +1778,38 @@ function LinkDevice({ account, onDone, onCancel }: {
   return (
     <div className="screen invite-screen">
       <div className="signin-panel card">
-        <h1>{approved ? "Set a vault PIN" : "Link this device"}</h1>
-        {approved ? (
+        <h1>{freshStart ? "Start fresh" : approved ? "Set a vault PIN" : "Link this device"}</h1>
+        {freshStart ? (
+          <form onSubmit={async (e) => {
+            e.preventDefault();
+            if (busy || freshConfirmation !== "START FRESH") return;
+            setBusy(true);
+            setError("");
+            try {
+              await rt.startFresh(account, freshPassword, freshConfirmation, pin, freshName);
+              onDone();
+            } catch (ex) {
+              setError((ex as Error).message);
+            } finally {
+              setFreshPassword("");
+              setBusy(false);
+            }
+          }}>
+            <p className="warn">This permanently deletes the old mailbox’s shared history and pending messages, and disconnects linked devices. Your account stays the same, but contacts will need to add your new Bleep ID.</p>
+            <label>Display name <input value={freshName} maxLength={40} required onChange={(e) => setFreshName(e.target.value)} /></label>
+            <label>Account password <input type="password" autoComplete="current-password" value={freshPassword} minLength={8} required onChange={(e) => setFreshPassword(e.target.value)} /></label>
+            <label>New vault PIN <input type="password" value={pin} minLength={4} required onChange={(e) => setPin(e.target.value)} /></label>
+            <label>Type START FRESH <input value={freshConfirmation} required onChange={(e) => setFreshConfirmation(e.target.value)} /></label>
+            <button className="primary" disabled={busy || freshConfirmation !== "START FRESH"}>{busy ? "Creating vault…" : "Replace my mailbox"}</button>
+            <button type="button" className="ghost" disabled={busy} onClick={() => {
+              setFreshStart(false);
+              setFreshPassword("");
+              setFreshConfirmation("");
+              setPin("");
+              setError("");
+            }}>Back to device linking</button>
+          </form>
+        ) : approved ? (
           <form onSubmit={async (e) => {
             e.preventDefault();
             setBusy(true);
@@ -1783,6 +1828,28 @@ function LinkDevice({ account, onDone, onCancel }: {
           </form>
         ) : (
           <>
+            {recoveryBackup && (
+              <section>
+                <button type="button" className="primary" disabled={busy} onClick={() => { setShowPasskey(!showPasskey); setError(""); }}>Recover with passkey</button>
+                {showPasskey && <form onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (busy) return;
+                  setBusy(true);
+                  setError("");
+                  try {
+                    await rt.finishSignInWithPasskey(account, recoveryBackup, pin);
+                    onDone();
+                  } catch (ex) {
+                    setError((ex as Error).message || "Could not open your backup.");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}>
+                  <label>New vault PIN <input type="password" value={pin} minLength={4} required onChange={(e) => setPin(e.target.value)} /></label>
+                  <button className="ghost" disabled={busy}>{busy ? "Opening backup…" : "Use passkey and open chats"}</button>
+                </form>}
+              </section>
+            )}
             <p>On an unlocked Bleep device, go to You → Devices → Link a device.</p>
             {qr && <img src={qr} alt="Device pairing QR code" width={220} height={220} />}
             {code && <button type="button" className="ghost" onClick={() => void navigator.clipboard.writeText(code).catch(() => setError("Could not copy the link code."))}>Copy link code</button>}
@@ -1809,10 +1876,11 @@ function LinkDevice({ account, onDone, onCancel }: {
               </form>
             </details>
             <p className="note">Without an enrolled device or an encrypted export, your existing chats cannot be opened here.</p>
+            <button type="button" className="ghost" disabled={busy} onClick={() => { setError(""); setPin(""); setFreshStart(true); }}>Start fresh</button>
           </>
         )}
         {error && <p role="alert">{error}</p>}
-        {error && <button type="button" className="ghost" disabled={busy} onClick={() => { setError(""); setQr(""); setCode(""); setApproved(null); setRetry(retry + 1); }}>New link</button>}
+        {error && !freshStart && <button type="button" className="ghost" disabled={busy} onClick={() => { setError(""); setQr(""); setCode(""); setApproved(null); setRetry(retry + 1); }}>New link</button>}
         <button type="button" className="ghost" disabled={busy} onClick={onCancel}>Back to sign in</button>
       </div>
     </div>
@@ -1863,6 +1931,49 @@ function LinkQrCamera({ onRead }: { onRead: (code: string) => void }) {
   return error ? <p role="alert">{error}</p> : <video ref={video} width="240" style={{ maxWidth: "100%" }} muted playsInline />;
 }
 
+function PasskeyRecovery() {
+  const [ready, setReady] = useState<boolean | null>(null);
+  const [pin, setPin] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const token = rt.token;
+    if (token) void api.vaultBackupStatus(token).then((result: { ready: boolean }) => setReady(result.ready))
+      .catch(() => setError("Could not check your recovery backup."));
+  }, []);
+  return (
+    <section>
+      <h3>Passkey recovery</h3>
+      <p className="note">{ready === true ? "Your encrypted backup is ready. On a new browser, sign in and choose Recover with passkey." : "Set up an encrypted backup now so you can open shared chats on a new browser using your passkey."}</p>
+      {ready !== null && (ready || canUseRecoveryPasskey()) && <details>
+        <summary>{ready ? "Remove recovery backup" : "Set up recovery"}</summary>
+        <form onSubmit={async (e) => {
+          e.preventDefault();
+          if (busy) return;
+          setBusy(true);
+          setError("");
+          try {
+            if (ready) await rt.disablePasskeyRecovery(pin);
+            else await rt.enablePasskeyRecovery(pin);
+            setReady(!ready);
+          } catch (ex) {
+            setError((ex as Error).message || "Recovery setup could not be completed.");
+          } finally {
+            setPin("");
+            setBusy(false);
+          }
+        }}>
+          <p className="note">{ready ? "Removing this backup disables passkey recovery until you set it up again." : "Bleep will ask you to create a passkey and check that it can reopen the backup."}</p>
+          <label>Vault PIN <input type="password" value={pin} minLength={4} required onChange={(e) => setPin(e.target.value)} /></label>
+          <button className="ghost" disabled={busy}>{busy ? "Working…" : ready ? "Remove backup" : "Create and verify backup"}</button>
+        </form>
+      </details>}
+      {ready === false && !canUseRecoveryPasskey() && <p className="note">This browser does not support passkey recovery.</p>}
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
 function AccountDevices() {
   const [rows, setRows] = useState<{ device_id: string; label: string; created_band: string; revoked: boolean; erase_requested: boolean; this_device: boolean }[]>([]);
   const [note, setNote] = useState("");
@@ -1883,6 +1994,7 @@ function AccountDevices() {
   return (
     <section id="device-list">
       <h3>Devices</h3>
+      <PasskeyRecovery />
       <details onToggle={(e) => { if (!e.currentTarget.open) setLinkCamera(false); }}>
         <summary>Link a device</summary>
         <form onSubmit={async (e) => {

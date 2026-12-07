@@ -90,6 +90,14 @@ export const api = {
     }),
   createDeviceLink: (token: string, recipient_key: string) =>
     req("/v1/accounts/device-links", { method: "POST", headers: headers(token), body: JSON.stringify({ recipient_key }) }),
+  vaultBackup: (token: string) =>
+    req("/v1/accounts/vault-backup", { headers: headers(token), cache: "no-store" }),
+  vaultBackupStatus: (token: string) =>
+    req("/v1/accounts/vault-backup/status", { headers: headers(token), cache: "no-store" }),
+  saveVaultBackup: (token: string, body: unknown) =>
+    req("/v1/accounts/vault-backup", { method: "PUT", headers: headers(token), body: JSON.stringify(body) }),
+  removeVaultBackup: (token: string) =>
+    req("/v1/accounts/vault-backup", { method: "DELETE", headers: headers(token) }),
   deviceLink: (token: string, id: string) =>
     req(`/v1/accounts/device-links/${id}`, { headers: headers(token), cache: "no-store" }),
   approveDeviceLink: (token: string, id: string, key: string, transfer: string) =>

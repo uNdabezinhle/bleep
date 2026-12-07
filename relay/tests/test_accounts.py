@@ -27,7 +27,7 @@ def auth(token: str) -> dict:
     return {**HDR, "Authorization": f"Bearer {token}"}
 
 
-def sign_in_device(c: TestClient, account_token: str, reg: dict, label: str, link_id: str | None = None, status: int = 201) -> dict:
+def sign_in_device(c: TestClient, account_token: str, reg: dict, label: str, link_id: str | None = None, status: int = 201, fresh_start: dict | None = None) -> dict:
     ch = c.get("/v1/auth/challenge", headers=HDR).json()["nonce"]
     msg = b"BLEEP-AUTH-v1|" + reg["mailbox_id"].encode() + b"|" + ch.encode()
     sig = reg["_kp"]["ed_sk"].sign(msg).signature
@@ -39,6 +39,7 @@ def sign_in_device(c: TestClient, account_token: str, reg: dict, label: str, lin
             "nonce": ch,
             "signature_b64": b64e(sig),
             "link_id": link_id,
+            "fresh_start": fresh_start,
         },
         headers=auth(account_token),
     )
@@ -103,6 +104,48 @@ def test_device_link_requires_active_approval_and_is_consumed_once(monkeypatch):
         revoke = c.post(f"/v1/accounts/devices/{device['device_id']}/revoke", headers=auth(linked["token"]))
         assert revoke.status_code == 200, revoke.text
         assert c.put(f"{pending}/{key}", json=transfer, headers=headers).status_code == 401
+
+
+def test_fresh_start_keeps_login_and_replaces_only_the_confirmed_mailbox():
+    with client() as c:
+        credentials = {"email": "fresh@example.com", "password": "password1"}
+        account = c.post("/v1/accounts", json=credentials, headers=HDR).json()
+        token = account["account_token"]
+
+        def register() -> dict:
+            body = register_body()
+            kp = body.pop("_kp")
+            result = c.post("/v1/mailboxes", json=body, headers=HDR)
+            assert result.status_code == 201, result.text
+            return {**body, **result.json(), "_kp": kp}
+
+        old, new = register(), register()
+        device = sign_in_device(c, token, old, "old")
+        assert c.put("/v1/handles", json={"handle": "fresh"}, headers=auth(device["token"])).status_code == 200
+        backup_url = "/v1/accounts/vault-backup"
+        backup = {"credential_id": "credential", "salt": "A" * 43, "nonce": "B" * 16, "ciphertext": "C" * 80}
+        device_headers = auth(device["token"])
+        assert c.put(backup_url, json=backup, headers=auth(token)).status_code == 401
+        assert c.put(backup_url, json=backup, headers=device_headers).status_code == 204
+        assert c.put(backup_url, json=backup, headers=device_headers).status_code == 409
+        assert c.get(backup_url + "/status", headers=device_headers).json() == {"ready": True}
+        assert c.get(backup_url, headers=auth(token)).json() == {
+            "backup": {**backup, "mailbox_id": old["mailbox_id"]},
+        }
+        start = {"mailbox_id": old["mailbox_id"], "password": "password1", "confirmation": "START FRESH"}
+        sign_in_device(c, token, new, "new", status=401, fresh_start={**start, "password": "wrong-password"})
+        sign_in_device(c, token, new, "new", status=400, fresh_start={**start, "confirmation": "NO"})
+        sign_in_device(c, token, new, "new", status=409)
+        replacement = sign_in_device(c, token, new, "new", fresh_start=start)
+        assert replacement["handle"] == "fresh"
+        assert replacement["mailbox_id"] == new["mailbox_id"]
+        assert c.get("/v1/accounts/devices", headers=auth(device["token"])).status_code == 401
+        stale = register()
+        sign_in_device(c, token, stale, "stale reset", status=409, fresh_start=start)
+        login = c.post("/v1/accounts/login", json=credentials, headers=HDR).json()
+        assert login["account_id"] == account["account_id"]
+        assert login["mailbox_id"] == new["mailbox_id"]
+        assert c.get(backup_url, headers=auth(token)).json() == {"backup": None}
 
 
 def test_signup_login_and_legacy_mailbox():

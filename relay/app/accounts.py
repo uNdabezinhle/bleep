@@ -24,7 +24,7 @@ from .b64 import b64d, b64e
 from .config import settings
 from .crypto import auth_message, verify_ed25519
 from .db import get_session
-from .models import Account, ConfirmToken, Device, DeviceLink, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken
+from .models import Account, ConfirmToken, Device, DeviceLink, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken, VaultBackup
 from .rate import check
 from .util import HANDLE_RE, client_ip, hour_band, identity_fields, new_id, require_region, utcnow, valid_mailbox_id
 
@@ -44,12 +44,26 @@ class AccountIn(BaseModel):
     password: str = Field(min_length=8, max_length=200)
 
 
+class FreshStartIn(BaseModel):
+    mailbox_id: str
+    password: str = Field(min_length=8, max_length=200)
+    confirmation: str = Field(max_length=32)
+
+
 class DeviceIn(BaseModel):
     label: str = Field(default="browser", max_length=64)
     mailbox_id: str
     nonce: str
     signature_b64: str
     link_id: str | None = Field(default=None, max_length=32)
+    fresh_start: FreshStartIn | None = None
+
+
+class VaultBackupIn(BaseModel):
+    credential_id: str = Field(min_length=1, max_length=1400, pattern=r"^[A-Za-z0-9_-]+$")
+    salt: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")
+    nonce: str = Field(min_length=16, max_length=16, pattern=r"^[A-Za-z0-9_-]+$")
+    ciphertext: str = Field(min_length=43, max_length=8192, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class DeviceLinkIn(BaseModel):
@@ -251,6 +265,73 @@ async def login_account(
     }
 
 
+@router.get("/v1/accounts/vault-backup")
+async def get_vault_backup(
+    account_id: str = Depends(require_account),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    row = await session.get(VaultBackup, account_id)
+    if not row:
+        return {"backup": None}
+    box = await session.get(Mailbox, row.mailbox_id)
+    if not box or box.unlink_dead or box.account_id != account_id:
+        return {"backup": None}
+    return {"backup": {
+        "mailbox_id": row.mailbox_id, "credential_id": row.credential_id,
+        "salt": row.salt, "nonce": row.nonce, "ciphertext": row.ciphertext,
+    }}
+
+
+@router.get("/v1/accounts/vault-backup/status")
+async def vault_backup_status(
+    principal: Principal = Depends(require_mailbox),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    box = await guard_device(principal, session)
+    row = await session.get(VaultBackup, box.account_id) if box.account_id else None
+    return {"ready": bool(row and row.mailbox_id == box.id)}
+
+
+async def _lock_backup_owner(principal: Principal, session: AsyncSession) -> str:
+    box = await guard_device(principal, session)
+    account_id = box.account_id
+    if not account_id:
+        raise HTTPException(status_code=403, detail="linked device required")
+    await session.execute(update(Account).where(Account.id == account_id).values(id=account_id))
+    session.expire_all()
+    box = await guard_device(principal, session)
+    if box.account_id != account_id:
+        raise HTTPException(status_code=409, detail="mailbox changed")
+    return account_id
+
+
+@router.put("/v1/accounts/vault-backup", status_code=204)
+async def put_vault_backup(
+    body: VaultBackupIn,
+    principal: Principal = Depends(require_mailbox),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    account_id = await _lock_backup_owner(principal, session)
+    if await session.get(VaultBackup, account_id):
+        raise HTTPException(status_code=409, detail="vault backup already exists")
+    session.add(VaultBackup(account_id=account_id, mailbox_id=principal.mailbox_id, **body.model_dump()))
+    await session.commit()
+
+
+@router.delete("/v1/accounts/vault-backup", status_code=204)
+async def delete_vault_backup(
+    principal: Principal = Depends(require_mailbox),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    account_id = await _lock_backup_owner(principal, session)
+    await session.execute(delete(VaultBackup).where(VaultBackup.account_id == account_id))
+    await session.commit()
+
+
 @router.post("/v1/accounts/device-links", status_code=201)
 async def create_device_link(
     body: DeviceLinkIn,
@@ -369,7 +450,19 @@ async def add_device(
         raise HTTPException(status_code=401, detail="unknown mailbox")
     if box.account_id and box.account_id != account_id:
         raise HTTPException(status_code=409, detail="mailbox linked elsewhere")
-    if box.account_id is None:
+    old_box = None
+    if body.fresh_start:
+        reset = body.fresh_start
+        if reset.confirmation != "START FRESH" or body.link_id or box.account_id is not None:
+            raise HTTPException(status_code=400, detail="invalid fresh start request")
+        try:
+            _ph.verify(account.password_hash, reset.password)
+        except VerifyMismatchError:
+            raise HTTPException(status_code=401, detail=SAME_LOGIN) from None
+        old_box = await session.get(Mailbox, reset.mailbox_id)
+        if not old_box or old_box.unlink_dead or old_box.account_id != account_id:
+            raise HTTPException(status_code=409, detail="mailbox changed; sign in again")
+    elif box.account_id is None:
         linked = await session.scalar(select(Mailbox.id).where(Mailbox.account_id == account_id).limit(1))
         if linked is not None:
             raise HTTPException(status_code=409, detail="account already has a mailbox")
@@ -389,6 +482,18 @@ async def add_device(
         ))
         if not consumed.rowcount:
             raise HTTPException(status_code=409, detail="pairing request unavailable")
+    if old_box:
+        handle = old_box.handle
+        old_box.handle = None
+        old_box.unlink_dead = True
+        old_box.account_id = None
+        old_box.bytes_in_flight = 0
+        await session.execute(delete(OneTimePrekey).where(OneTimePrekey.mailbox_id == old_box.id))
+        await session.execute(delete(Envelope).where(Envelope.dest_mailbox_id == old_box.id))
+        for model in (Device, DeviceLink, HistoryBlob, HistoryFile, HistoryExtra, VaultBackup):
+            await session.execute(delete(model).where(model.account_id == account_id))
+        await session.flush()
+        box.handle = handle
     box.account_id = account_id
     credential = secrets.token_urlsafe(32)
     dev = Device(
@@ -662,6 +767,7 @@ async def close_account(
         await session.execute(delete(Envelope).where(Envelope.dest_mailbox_id == box.id))
     await session.execute(delete(Device).where(Device.account_id == account_id))
     await session.execute(delete(DeviceLink).where(DeviceLink.account_id == account_id))
+    await session.execute(delete(VaultBackup).where(VaultBackup.account_id == account_id))
     await session.execute(delete(ResetToken).where(ResetToken.account_id == account_id))
     await session.execute(delete(ConfirmToken).where(ConfirmToken.account_id == account_id))
     await session.execute(delete(HistoryBlob).where(HistoryBlob.account_id == account_id))
