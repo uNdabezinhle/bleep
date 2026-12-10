@@ -10,7 +10,7 @@ class GuardianPauseTest {
     @Test
     fun matchesTheSharedWebAndAndroidCases() {
         val fixture = generateSequence(File(".").absoluteFile) { it.parentFile }
-            .map { File(it, "testdata/guardian-pause.json") }
+            .map { File(it, "client/src/guardian/pause-cases.json") }
             .first { it.isFile }
         val cases = JSONArray(fixture.readText())
         for (index in 0 until cases.length()) {

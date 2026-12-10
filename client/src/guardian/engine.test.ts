@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import pauseCases from "../../../testdata/guardian-pause.json";
+import pauseCases from "./pause-cases.json";
 import { guardianPause, hasExifGps, looksOtp, scanFile, scanText, sniffMime, validLuhn, validSaId } from "./engine";
 
 describe("Guardian Pause", () => {
