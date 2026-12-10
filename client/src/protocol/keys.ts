@@ -156,7 +156,7 @@ export function shortIdFromInput(raw: string): string | null {
 }
 
 export function formatShortId(id: string): string {
-  const compact = id.replace(/-/g, "").toLowerCase();
+  const compact = id.replace(/-/g, "").toUpperCase();
   return `${compact.slice(0, 4)}-${compact.slice(4, 8)}`;
 }
 

@@ -139,6 +139,12 @@ export type VaultSnapshot = {
   blocked: string[];
   chambers: Record<string, ChamberMeta>;
   statuses: StatusItem[];
+  planSources?: Record<string, string>;
+  meetings?: Record<string, BleepMeeting>;
+  /** Reminder receipts are local to this encrypted vault, never shared. */
+  meetingReminders?: Record<string, number>;
+  /** Local channel follows. The relay does not keep a follower list. */
+  followedChannels?: Record<string, string>;
   groups: Record<string, GroupState>;
   prekeys: { spk: PrekeyHold; opks: PrekeyHold[] };
   androidPocket?: unknown;
@@ -152,6 +158,23 @@ export type VaultSnapshot = {
   alertSound?: boolean;
 };
 
+export type BleepMeeting = {
+  id: string;
+  host: string;
+  guest: string;
+  title: string;
+  description: string;
+  start: number;
+  end: number;
+  zone: string;
+  media: "audio" | "video";
+  revision: number;
+  cancelled?: boolean;
+  checkIn?: boolean;
+  arrivedAt?: number;
+  response?: { choice: "accepted" | "tentative" | "declined"; at: number };
+};
+
 export type StatusItem = {
   id: string;
   fromMailbox: string;
@@ -162,6 +185,8 @@ export type StatusItem = {
   name?: string;
   at: number;
   until: number;
+  revision?: number;
+  deleted?: boolean;
 };
 
 export type GroupState = {

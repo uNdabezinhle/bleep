@@ -287,3 +287,16 @@ function unique(hits: Hit[]): Hit[] {
     return true;
   });
 }
+
+const pauseRules = [
+  [/\b(?:send|share|forward|tell|give|read|provide)\b[^.!?\n]{0,50}\b(?:otp|one[- ]time (?:code|password|pin)|verification code|security code|login code)\b/i, "This message asks for a verification code. Keep login and payment codes private."],
+  [/\b(?:(?:new|updated|changed) (?:bank(?:ing)?|payment) (?:details|account)|(?:bank(?:ing)?|payment) (?:details|account) (?:have |has )?(?:changed|been updated))\b/i, "This message says payment details changed. Confirm the details with your contact before paying."],
+  [/\b(?:(?:pay|transfer|send (?:the )?money)\b[^.!?\n]{0,45}\b(?:now|immediately|urgently|asap|right away)|(?:urgent|immediately|urgently|asap)\b[^.!?\n]{0,45}\b(?:pay|transfer|send (?:the )?money))\b/i, "This message pressures you to pay quickly. Take time to verify the request with your contact."],
+] as const;
+
+export function guardianPause(text: string): string | undefined {
+  const body = text.split("\n").filter((line) => !line.trimStart().startsWith(">")).join("\n")
+    .replace(/"[^"\n]*"|“[^”\n]*”/g, ".")
+    .replace(/\b(?:never|do not|don['’]t|should not|shouldn['’]t)\s+(?:send|share|forward|tell|give|read|provide|pay|transfer)\b/gi, ".");
+  return pauseRules.find(([pattern]) => pattern.test(body))?.[1];
+}

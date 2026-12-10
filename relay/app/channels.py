@@ -2,9 +2,9 @@
 
 import re
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .auth import Principal, require_mailbox
@@ -51,9 +51,13 @@ async def list_channels(
     principal: Principal = Depends(require_mailbox),
     session: AsyncSession = Depends(get_session),
     _region: str = Depends(require_region),
+    q: str = Query("", max_length=40),
 ):
     check(f"channel-list:{principal.mailbox_id}", 60, window=600)
-    rows = (await session.execute(select(Channel).order_by(Channel.created_at.desc()).limit(100))).scalars().all()
+    query = select(Channel)
+    if q.strip():
+        query = query.where(func.lower(Channel.name).contains(q.strip().lower(), autoescape=True))
+    rows = (await session.execute(query.order_by(Channel.created_at.desc(), Channel.id.desc()).limit(100))).scalars().all()
     return {"items": [{"id": r.id, "name": r.name} for r in rows], "plaintext": True}
 
 

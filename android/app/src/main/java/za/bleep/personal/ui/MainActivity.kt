@@ -9,11 +9,15 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateColorAsState
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +26,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -29,12 +35,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.StrokeCap
@@ -43,6 +52,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -54,6 +64,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,10 +72,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +89,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import za.bleep.personal.BleepApp
+import za.bleep.personal.R
 import za.bleep.personal.net.RegionMismatch
 import za.bleep.personal.net.Relay
 import za.bleep.personal.protocol.Bytes
@@ -91,6 +106,7 @@ import za.bleep.personal.protocol.optionsOf
 import za.bleep.personal.protocol.votesOf
 import za.bleep.personal.protocol.REGION
 import za.bleep.personal.protocol.Session
+import za.bleep.personal.protocol.StatusItem
 import org.webrtc.EglBase
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoTrack
@@ -140,6 +156,7 @@ fun BleepRoot(app: BleepApp) {
 
     LaunchedEffect(gate) {
         if (gate != "app") return@LaunchedEffect
+        lastTouch = System.currentTimeMillis()
         while (true) {
             delay(5000)
             val sec = session.autoLockSec
@@ -199,7 +216,12 @@ fun BleepRoot(app: BleepApp) {
     }
     Column(
         Modifier.fillMaxSize().background(Ink).pointerInput(Unit) {
-            detectTapGestures { lastTouch = System.currentTimeMillis() }
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.changes.any { it.pressed }) lastTouch = System.currentTimeMillis()
+                }
+            }
         },
     ) {
         Row(
@@ -242,16 +264,18 @@ fun BleepRoot(app: BleepApp) {
                     }
                 }
             }
-            "app" -> AppPane(session, tick, { persist() }, { gate = "lock" }, { pin = it }, { who, kind -> beginCall(who, kind, false) }, {
-                call.hangup()
-                session.listenBackground = false
-                ListenService.stop(ctx)
-                app.live = null
-                app.livePin = ""
-                app.vault.erase()
-                gate = "setup"
-                err = "This device was erased. A phone that never contacts the box keeps its files. This one just did."
-            })
+            "app" -> Box(Modifier.weight(1f).fillMaxWidth().navigationBarsPadding()) {
+                AppPane(session, tick, { persist() }, { gate = "lock" }, { pin = it }, { who, kind -> beginCall(who, kind, false) }, {
+                    call.hangup()
+                    session.listenBackground = false
+                    ListenService.stop(ctx)
+                    app.live = null
+                    app.livePin = ""
+                    app.vault.erase()
+                    gate = "setup"
+                    err = "This device was erased. A phone that never contacts the box keeps its files. This one just did."
+                })
+            }
         }
     }
 }
@@ -307,6 +331,10 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             color = TextC,
             fontSize = 26.sp,
         )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Image(painterResource(R.drawable.bleep_mark), contentDescription = null, modifier = Modifier.size(32.dp))
+            Text("Bleep", color = Amber, fontSize = 22.sp)
+        }
         Text("To open existing chats on this phone, link it from a device where Bleep is already open.", color = Mute)
         if (mode != "reset") {
             Row {
@@ -403,6 +431,9 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
     val context = androidx.compose.ui.platform.LocalContext.current
     val qr = remember(link) { qrBitmap(link.code.toString()) }
     var transfer by remember(link) { mutableStateOf<String?>(null) }
+    var hasRecoveryKey by remember(link) { mutableStateOf(false) }
+    var showRecoveryKey by remember(link) { mutableStateOf(false) }
+    var recoveryKey by remember(link) { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -428,6 +459,7 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
     }
     LaunchedEffect(link) {
         try {
+            hasRecoveryKey = withContext(Dispatchers.IO) { runCatching { session.hasRecoveryKeyBackup(link) }.getOrDefault(false) }
             while (transfer == null) {
                 transfer = withContext(Dispatchers.IO) { session.readLink(link) }
                 if (transfer == null) delay(2000)
@@ -447,6 +479,24 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
                 val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
                 clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Bleep device link", link.code.toString()))
             }) { Text("Copy link code", color = Amber) }
+            if (hasRecoveryKey) TextButton(enabled = !busy, onClick = { showRecoveryKey = !showRecoveryKey }) {
+                Text("Recover with a recovery key", color = Amber)
+            }
+            if (showRecoveryKey) {
+                Field("Recovery key", recoveryKey, password = true) { recoveryKey = it }
+                Field("New vault PIN", pin, password = true) { pin = it }
+                TextButton(enabled = !busy && pin.length >= 4 && recoveryKey.isNotBlank(), onClick = {
+                    busy = true
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { session.finishLinkFromRecoveryKey(link, recoveryKey) }
+                            onOpen(pin)
+                        } catch (ex: Exception) {
+                            error = ex.message ?: "Could not open the backup."
+                        } finally { busy = false; recoveryKey = "" }
+                    }
+                }) { Text("Open backed-up chats", color = Amber) }
+            }
             TextButton(onClick = { showBackup = !showBackup }) { Text("Use an encrypted export", color = Amber) }
             if (showBackup) {
                 Field("Export passphrase", passphrase, password = true) { passphrase = it }
@@ -499,10 +549,15 @@ fun LockPane(err: String, onUnlock: (String) -> Unit) {
 
 @Composable
 fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, onPin: (String) -> Unit, onStartCall: (Peer, String) -> Unit, onErased: () -> Unit) {
-    var tab by remember { mutableStateOf("me") }
+    var tab by remember { mutableStateOf("chats") }
     var peer by remember { mutableStateOf<Peer?>(null) }
     var groupId by remember { mutableStateOf<String?>(null) }
     var chamberId by remember { mutableStateOf<String?>(null) }
+    var calendarTarget by remember { mutableStateOf<String?>(null) }
+    var checkInGuest by remember { mutableStateOf<String?>(null) }
+    var planSource by remember { mutableStateOf<PlanSource?>(null) }
+    var jumpTo by remember { mutableStateOf<String?>(null) }
+    var meetingReminder by remember { mutableStateOf<org.json.JSONObject?>(null) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     DisposableEffect(session.captureNotice, peer?.mailboxId) {
@@ -522,6 +577,9 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
     LaunchedEffect(session.token) {
         while (true) {
             delay(2500)
+            if (session.uiResumed) {
+                meetingReminder = session.nextMeetingReminder(active = meetingReminder)
+            }
             try {
                 withContext(Dispatchers.IO) {
                     session.poll()
@@ -540,14 +598,67 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
     }
     @Suppress("UNUSED_EXPRESSION")
     tick
+    val threadOpen = peer != null || groupId != null || chamberId != null
+    val entrance = remember { Animatable(1f) }
+    LaunchedEffect(tab, threadOpen) {
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            entrance.snapTo(.72f)
+            entrance.animateTo(1f, tween(160))
+        } else {
+            entrance.snapTo(1f)
+        }
+    }
     Column(Modifier.fillMaxSize()) {
-        if (peer == null && groupId == null && chamberId == null) Row(Modifier.fillMaxWidth()) {
-            listOf("chats" to "Chats", "requests" to "Requests", "report" to "Guardian", "me" to "You").forEach { (t, label) ->
-                TextButton(onClick = { tab = t; peer = null; groupId = null; chamberId = null }) {
-                    Text(label, color = if (tab == t) Amber else Mute, fontSize = 11.sp)
-                }
+        val reminder = meetingReminder
+        val current = reminder?.let { session.meetings[it.optString("id")] }
+        if (reminder != null && current != null && current.optLong("revision") == reminder.optLong("revision") &&
+            !current.optBoolean("cancelled") && current.optJSONObject("response")?.optString("choice") != "declined" &&
+            (if (current.optBoolean("checkIn")) !current.has("arrivedAt") else current.optLong("end") > System.currentTimeMillis())) {
+            fun acknowledgeReminder() {
+                session.acknowledgeMeetingReminder(current.optString("id"), current.optLong("revision"))
+                meetingReminder = session.nextMeetingReminder()
+                bump()
             }
-            TextButton(onClick = onLock) { Text("LOCK", color = Mute, fontSize = 11.sp) }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (current.optBoolean("checkIn")) "Check-in deadline passed. No arrival received." else "Upcoming BleepMeet", modifier = Modifier.weight(1f), color = TextC)
+                TextButton(onClick = {
+                    calendarTarget = current.optString("id")
+                    peer = null; groupId = null; chamberId = null; tab = "calendar"; acknowledgeReminder()
+                }) { Text(if (current.optBoolean("checkIn")) "View check-in" else "View meeting") }
+                TextButton(onClick = { acknowledgeReminder() }) { Text("Dismiss") }
+            }
+        }
+        Column(Modifier.weight(1f).graphicsLayer { alpha = entrance.value }) {
+        if (!threadOpen) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            val title = when (tab) {
+                "updates" -> "Updates"
+                "communities" -> "Communities"
+                "calls" -> "Calls"
+                "calendar" -> "BleepCalendar"
+                "marketplace" -> "BleepMarketplace"
+                "games" -> "BleepGames"
+                "tools" -> "More"
+                "me" -> "You"
+                "report" -> "Guardian"
+                "requests" -> "Requests"
+                else -> "Chats"
+            }
+            Text(title, color = TextC, fontSize = 24.sp)
+            Row {
+                when (tab) {
+                    "chats" -> TextButton(onClick = { tab = "requests" }) {
+                        Text(if (session.requests.isEmpty()) "Requests" else "Requests · ${session.requests.size}", color = Amber)
+                    }
+                    "requests" -> TextButton(onClick = { tab = "chats" }) { Text("Back to chats", color = Amber) }
+                    "calls" -> TextButton(onClick = { tab = "calendar" }) { Text("Schedule", color = Amber) }
+                    "calendar" -> TextButton(onClick = { tab = "calls" }) { Text("Back to calls", color = Amber) }
+                    "me" -> TextButton(onClick = { tab = "tools" }) { Text("More", color = Amber) }
+                    "tools", "games" -> TextButton(onClick = { tab = "me" }) { Text("Back to You", color = Amber) }
+                    "marketplace" -> TextButton(onClick = { tab = "me" }) { Text("Back to You", color = Amber) }
+                    "report" -> TextButton(onClick = { tab = "me" }) { Text("Back to You", color = Amber) }
+                }
+                TextButton(onClick = onLock) { Text("Lock", color = Mute) }
+            }
         }
         when {
             peer != null || groupId != null || chamberId != null -> ThreadPane(
@@ -559,8 +670,27 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
                 { chamberId = it; peer = null; groupId = null },
                 { peer = null; groupId = null; chamberId = null },
                 onStartCall,
+                onCheckIn = { contact -> checkInGuest = contact.mailboxId; peer = null; tab = "calendar" },
+                onPlan = { contact, message -> planSource = PlanSource(contact.mailboxId, message.id); peer = null; tab = "calendar" },
+                jumpTo = jumpTo,
+                onJumpUsed = { jumpTo = null },
             )
             tab == "me" -> MePane(session, bump, onPin, onErased)
+            tab == "calls" -> DiallerPane(session, onStartCall)
+            tab == "calendar" -> BleepCalendarPane(
+                session, bump, onStartCall, planSource, { planSource = null }, checkInGuest, { checkInGuest = null },
+                calendarTarget, { calendarTarget = null },
+            ) { contact, message ->
+                jumpTo = message.id; peer = contact; tab = "chats"
+            }
+            tab == "marketplace" -> MarketplacePane(session)
+            tab == "games" -> BleepGamesPane()
+            tab == "tools" -> Column(Modifier.padding(16.dp)) {
+                Text("Bleep tools", color = TextC, fontSize = 22.sp)
+                listOf("calendar" to "BleepCalendar", "marketplace" to "BleepMarketplace", "games" to "BleepGames", "report" to "Guardian")
+                    .forEach { (destination, label) -> TextButton(onClick = { tab = destination }) { Text(label, color = Amber) } }
+            }
+            tab == "communities" -> CommunitiesPane(session)
             tab == "requests" -> RequestsPane(
                 session,
                 bump,
@@ -575,7 +705,36 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
                 { peer = it; groupId = null; chamberId = null },
                 { groupId = it; peer = null; chamberId = null },
                 { chamberId = it; peer = null; groupId = null },
+                updatesOnly = tab == "updates",
             )
+        }
+        }
+        if (!threadOpen) Row(
+            Modifier.fillMaxWidth().height(68.dp).background(Ink).selectableGroup().padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            listOf(
+                Triple("chats", "Chats", "M5 5h14v11H8l-3 3z"),
+                Triple("updates", "Updates", "M4 12h4l3-7 3 14 3-7h3"),
+                Triple("communities", "Communities", "M4 5h7v6H4z M13 5h7v6h-7z M4 13h7v6H4z M13 13h7v6h-7z"),
+                Triple("calls", "Calls", "M6 4h4l1 5-2 2 4 4 2-2 5 1v4c0 1-1 2-2 2C10 20 4 14 4 6c0-1 1-2 2-2z"),
+                Triple("me", "You", "M12 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 19c1-4 11-4 12 0"),
+            ).forEach { (id, label, path) ->
+                val active = id == tab || id == "chats" && tab == "requests" || id == "me" && tab in setOf("report", "marketplace", "tools", "games") || id == "calls" && tab == "calendar"
+                val pill by animateColorAsState(
+                    if (active) Color(0xFF263F61) else Color.Transparent, tween(150), label = "Navigation highlight",
+                )
+                Column(
+                    Modifier.weight(1f).height(60.dp).selectable(active, role = Role.Tab, onClick = { tab = id }),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+                ) {
+                    Box(Modifier.size(width = 46.dp, height = 28.dp).background(pill, RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center) {
+                        ActionIcon("", path, if (active) Amber else Mute)
+                    }
+                    Text(label, color = if (active) TextC else Mute, fontSize = 12.sp, maxLines = 1)
+                }
+            }
         }
     }
 }
@@ -839,12 +998,18 @@ fun MePane(session: Session, bump: () -> Unit, onPin: (String) -> Unit, onErased
 }
 
 @Composable
-fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGroup: (String) -> Unit, openChamber: (String) -> Unit) {
+fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGroup: (String) -> Unit, openChamber: (String) -> Unit, updatesOnly: Boolean = false) {
     var code by remember { mutableStateOf("") }
     var hello by remember { mutableStateOf("Sawubona — request to message.") }
     var err by remember { mutableStateOf("") }
-    var listMode by remember { mutableStateOf("chats") }
+    var listMode by remember(updatesOnly) { mutableStateOf("chats") }
+    var composing by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
+    var statusEditor by remember { mutableStateOf(false) }
+    var statusEditId by remember { mutableStateOf<String?>(null) }
+    var statusOpened by remember { mutableStateOf<StatusItem?>(null) }
+    var confirmStatusDelete by remember { mutableStateOf(false) }
+    var viewedStatuses by remember { mutableStateOf(setOf<String>()) }
     var statusHits by remember { mutableStateOf<List<Hit>>(emptyList()) }
     var statusFile by remember { mutableStateOf<Triple<ByteArray, String, String>?>(null) }
     var groupName by remember { mutableStateOf("") }
@@ -875,9 +1040,11 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
                     statusHits = hits
                     statusFile = Triple(bytes, mime, name)
                 } else {
-                    withContext(Dispatchers.IO) { session.publishStatus(statusText, bytes, mime, name) }
+                    withContext(Dispatchers.IO) { session.publishStatus(statusText, bytes, mime, name, statusEditId) }
                     statusText = ""
-                    err = "Status sealed for 24 hours. There is no viewer list."
+                    statusEditor = false
+                    statusEditId = null
+                    err = ""
                     bump()
                 }
             } catch (e: Exception) {
@@ -889,8 +1056,8 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(Modifier.fillMaxWidth()) {
-            listOf("chats" to "Chats", "chambers" to "Chambers", "groups" to "Groups", "channels" to "Channels", "starred" to "Starred").forEach { (id, label) ->
+        if (!updatesOnly) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            listOf("chats" to "Chats", "chambers" to "Chambers", "groups" to "Groups", "starred" to "Starred").forEach { (id, label) ->
                 TextButton(onClick = { listMode = id }) {
                     Text(label, color = if (listMode == id) Amber else Mute, fontSize = 13.sp)
                 }
@@ -913,10 +1080,6 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
                     }.padding(vertical = 8.dp),
                 )
             }
-            return@Column
-        }
-        if (listMode == "channels") {
-            ChannelsBlock(session, bump)
             return@Column
         }
         if (listMode == "chambers") {
@@ -993,6 +1156,9 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
             if (err.isNotEmpty()) Text(err, color = Bad)
             return@Column
         }
+        if (!updatesOnly) {
+        TextButton(onClick = { composing = !composing }) { Text(if (composing) "Close new chat" else "+ New chat", color = Amber) }
+        if (composing) {
         Field("Bleep ID or handle", code) { code = it }
         var query by remember { mutableStateOf("") }
         var hits by remember { mutableStateOf(org.json.JSONArray()) }
@@ -1043,14 +1209,67 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
                 }
             }
         }
-        var find by remember { mutableStateOf("") }
-        Text("Status", color = TextC, fontSize = 16.sp)
-        Text("A status stays for 24 hours. There is no viewer list. Capture is still possible.", color = Mute, fontSize = 12.sp)
-        session.statuses.take(8).forEach { st ->
-            Text((st.fromName.ifBlank { "Status" }) + (st.text?.let { ": $it" } ?: ""), color = TextC, fontSize = 13.sp)
-            if (!st.bytesB64.isNullOrBlank() && (st.mime ?: "").startsWith("image/")) JpegFace(st.bytesB64, 160)
-            else if (!st.name.isNullOrBlank() && !st.bytesB64.isNullOrBlank()) Text(st.name, color = Mute, fontSize = 12.sp)
         }
+        } else {
+        Text("Status", color = TextC, fontSize = 16.sp)
+        TextButton(onClick = { statusText = ""; statusEditId = null; statusEditor = true }) {
+            Text("+ Add status", color = Amber)
+        }
+        val liveStatuses = session.statuses.filter { !it.deleted && it.until > System.currentTimeMillis() }.sortedByDescending { it.at }
+        fun statusKey(item: StatusItem) = "${item.fromMailbox}/${item.id}/${item.revision}"
+        val owns = liveStatuses.filter { it.fromMailbox == session.id.mailboxId }
+        val contacts = liveStatuses.filter { it.fromMailbox != session.id.mailboxId && it.fromMailbox !in session.blocked }
+        listOf("Your status" to owns, "Recent updates" to contacts.filter { statusKey(it) !in viewedStatuses },
+            "Viewed updates" to contacts.filter { statusKey(it) in viewedStatuses }).forEach { (heading, items) ->
+            if (items.isNotEmpty() || heading == "Recent updates") Text(heading, color = Mute)
+            if (heading == "Recent updates" && items.isEmpty()) Text("No new updates.", color = Mute, fontSize = 12.sp)
+            items.forEach { st ->
+                Row(Modifier.fillMaxWidth().clickable {
+                    statusOpened = st
+                    viewedStatuses = viewedStatuses + statusKey(st)
+                }.heightIn(min = 56.dp).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(36.dp).background(Color(0xFF263F61), RoundedCornerShape(18.dp)), contentAlignment = Alignment.Center) {
+                        Text(st.fromName.take(1).uppercase(), color = Amber)
+                    }
+                    Column {
+                        Text(st.fromName.ifBlank { "Status" }, color = TextC)
+                        Text(android.text.format.DateFormat.getTimeFormat(ctx).format(java.util.Date(st.at)), color = Mute, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        val open = statusOpened?.let { target -> liveStatuses.find { it.id == target.id && it.fromMailbox == target.fromMailbox } }
+        if (open != null) AlertDialog(
+            onDismissRequest = { statusOpened = null; confirmStatusDelete = false },
+            title = { Text(if (confirmStatusDelete) "Delete this status?" else open.fromName) },
+            text = {
+                if (!confirmStatusDelete) Column {
+                    open.text?.let { Text(it) }
+                    if (!open.bytesB64.isNullOrBlank() && open.mime?.startsWith("image/") == true) JpegFace(open.bytesB64, 160)
+                    else open.name?.let { Text(it) }
+                }
+            },
+            confirmButton = {
+                if (confirmStatusDelete) TextButton(onClick = {
+                    statusOpened = null; confirmStatusDelete = false
+                    scope.launch {
+                        try { withContext(Dispatchers.IO) { session.deleteStatus(open.id) } }
+                        catch (ex: Exception) { err = ex.message ?: "Could not delete status." }
+                        finally { bump() }
+                    }
+                }) { Text("Delete") }
+                else Row {
+                    if (open.fromMailbox == session.id.mailboxId) {
+                        TextButton(onClick = { statusText = open.text.orEmpty(); statusEditId = open.id; statusEditor = true; statusOpened = null }) { Text("Edit") }
+                        TextButton(onClick = { confirmStatusDelete = true }) { Text("Delete") }
+                    }
+                    TextButton(onClick = { statusOpened = null }) { Text("Close") }
+                }
+            },
+            dismissButton = { if (confirmStatusDelete) TextButton(onClick = { confirmStatusDelete = false }) { Text("Cancel") } },
+        )
+        if (statusEditor) {
+        Text(if (statusEditId == null) "New status" else "Edit status", color = TextC)
         Field("Status text", statusText) { statusText = it }
         if (statusHits.isNotEmpty()) {
             statusHits.forEach { Text(it.reason, color = Amber, fontSize = 13.sp) }
@@ -1062,15 +1281,15 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
                         try {
                             withContext(Dispatchers.IO) {
                                 if (file != null && file.second.startsWith("image/") && statusHits.any { it.rule == "exif-gps" }) {
-                                    session.publishStatus(statusText, Guardian.stripJpegExif(file.first), file.second, file.third)
+                                    session.publishStatus(statusText, Guardian.stripJpegExif(file.first), file.second, file.third, statusEditId)
                                 } else if (file != null) {
-                                    session.publishStatus(statusText, file.first, file.second, file.third)
-                                } else session.publishStatus(statusText)
+                                    session.publishStatus(statusText, file.first, file.second, file.third, statusEditId)
+                                } else session.publishStatus(statusText, editId = statusEditId)
                             }
                             statusText = ""
                             statusHits = emptyList()
                             statusFile = null
-                            err = "Status sealed for 24 hours. There is no viewer list."
+                            statusEditor = false; statusEditId = null; err = ""
                             bump()
                         } catch (e: Exception) {
                             err = e.message ?: "status failed"
@@ -1087,38 +1306,65 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
                         val hits = if (session.guardianMode == "off") emptyList() else Guardian.scan(statusText)
                         if (hits.isNotEmpty()) statusHits = hits
                         else {
-                            withContext(Dispatchers.IO) { session.publishStatus(statusText) }
+                            withContext(Dispatchers.IO) { session.publishStatus(statusText, editId = statusEditId) }
                             statusText = ""
-                            err = "Status sealed for 24 hours. There is no viewer list."
+                            statusEditor = false; statusEditId = null; err = ""
                             bump()
                         }
                     } catch (e: Exception) {
                         err = e.message ?: "status failed"
                     }
                 }
-            }) { Text("Share status", color = Amber) }
+            }) { Text(if (statusEditId == null) "Share status" else "Save changes", color = Amber) }
         }
+        TextButton(onClick = { statusEditor = false; statusEditId = null; statusHits = emptyList(); statusFile = null }) { Text("Cancel", color = Mute) }
+        }
+        if (err.isNotBlank()) Text(err, color = Mute)
+        Text("Discover channels", color = TextC, fontSize = 20.sp)
+        ChannelsBlock(session, bump)
+        return@Column
+        }
+        var find by remember { mutableStateOf("") }
         Field("Search this phone", find) { find = it }
         val q = find.trim()
-        session.peers.values.filter { it.accepted }.filter { p ->
+        val chats = session.peers.values.filter { it.accepted }.filter { p ->
             if (q.isEmpty()) true
             else {
                 val name = p.nickname?.takeIf { it.isNotBlank() } ?: p.displayName
-                name.contains(q, true) || session.threads[p.mailboxId].orEmpty().any { m -> m.text.contains(q, true) }
+                name.contains(q, true) || session.threads[p.mailboxId].orEmpty().any { m -> !m.deleted && m.text.contains(q, true) }
             }
-        }.forEach { p ->
+        }.sortedByDescending { p -> session.threads[p.mailboxId].orEmpty().lastOrNull { !it.deleted }?.at ?: 0L }
+        if (chats.isEmpty()) Text(if (q.isBlank()) "No chats yet." else "No chats match your search.", color = Mute)
+        chats.forEach { p ->
             val last = session.threads[p.mailboxId].orEmpty().lastOrNull { !it.deleted }
-            Column(Modifier.fillMaxWidth().clickable { open(p) }.padding(vertical = 8.dp)) {
-                Text(chatName(p), color = TextC)
-                if (last != null) {
-                    val line = last.text.ifBlank {
-                        when (last.kind) {
-                            "photo" -> "Photo"
-                            "voice" -> "Voice note"
-                            else -> last.kind
+            Row(
+                Modifier.fillMaxWidth().background(Paper, RoundedCornerShape(14.dp))
+                    .clickable { open(p) }.heightIn(min = 60.dp).padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(36.dp).background(Color(0xFF263F61), RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                    Text(chatName(p).take(1).uppercase(), color = Amber)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(chatName(p), color = TextC, maxLines = 1)
+                    if (last != null) {
+                        val line = last.text.ifBlank {
+                            when (last.kind) {
+                                "photo" -> "Photo"
+                                "voice" -> "Voice note"
+                                else -> last.kind
+                            }
                         }
+                        Text(line, color = Mute, fontSize = 12.sp, maxLines = 1)
                     }
-                    Text(line, color = Mute, fontSize = 12.sp, maxLines = 1)
+                }
+                if (last != null) {
+                    val date = java.util.Date(last.at)
+                    val formatter = if (android.text.format.DateUtils.isToday(last.at)) {
+                        android.text.format.DateFormat.getTimeFormat(ctx)
+                    } else android.text.format.DateFormat.getDateFormat(ctx)
+                    Text(formatter.format(date), color = Mute, fontSize = 11.sp, maxLines = 1)
                 }
             }
         }
@@ -1192,6 +1438,10 @@ fun ThreadPane(
     onOpenChamber: (String) -> Unit = {},
     onClose: () -> Unit = {},
     onStartCall: (Peer, String) -> Unit = { _, _ -> },
+    onCheckIn: (Peer) -> Unit = {},
+    onPlan: (Peer, ChatMsg) -> Unit = { _, _ -> },
+    jumpTo: String? = null,
+    onJumpUsed: () -> Unit = {},
 ) {
     var text by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<Hit>>(emptyList()) }
@@ -1295,6 +1545,36 @@ fun ThreadPane(
     var nick by remember(threadKey) { mutableStateOf(peer?.nickname.orEmpty()) }
     var showMedia by remember(threadKey) { mutableStateOf(false) }
     val dm = peer != null && groupId == null && chamberId == null
+    val directContact = peer?.takeIf { dm && it.accepted && !session.isBlocked(it) }
+    val messages = msgs.asReversed()
+    val messageList = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(jumpTo) {
+        if (jumpTo != null) {
+            val index = messages.indexOfFirst { it.id == jumpTo }
+            if (index >= 0) messageList.scrollToItem(index)
+            onJumpUsed()
+        }
+    }
+    val dismissedPauses = remember(threadKey) { mutableStateMapOf<String, String>() }
+    var reviewVerification by remember(threadKey) { mutableStateOf(false) }
+    val safetyNumber = talk?.takeIf { groupId == null }?.let { contact ->
+        remember(contact.edPk, contact.xPk, contact.mlkemPk) {
+            val mine = if (session.id.pqSeed.size == 64) Crypto.pqPublic(session.id.pqSeed) else null
+            val theirs = contact.mlkemPk?.takeIf { it.size == 1184 }
+            Crypto.safetyNumber(
+                Crypto.SafetyParty(session.id.edPk, session.id.xPk, mine.takeIf { theirs != null }),
+                Crypto.SafetyParty(contact.edPk, contact.xPk, theirs.takeIf { mine != null }),
+            )
+        }
+    }
+    if (reviewVerification && safetyNumber != null) {
+        AlertDialog(
+            onDismissRequest = { reviewVerification = false },
+            title = { Text("Contact verification") },
+            text = { Text("Compare this safety number with your contact through a trusted channel.\n\n$safetyNumber") },
+            confirmButton = { TextButton(onClick = { reviewVerification = false }) { Text("Done") } },
+        )
+    }
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         if (dm && peer != null) JpegFace(peer.avatarB64, 40)
         Text(
@@ -1320,17 +1600,9 @@ fun ThreadPane(
                 fontSize = 12.sp,
             )
         }
-        if (talk != null && groupId == null) {
+        if (safetyNumber != null) {
             Text(
-                run {
-                    val mine = if (session.id.pqSeed.size == 64) Crypto.pqPublic(session.id.pqSeed) else null
-                    val theirs = talk.mlkemPk
-                    val ready = mine != null && theirs != null && theirs.size == 1184
-                    Crypto.safetyNumber(
-                        Crypto.SafetyParty(session.id.edPk, session.id.xPk, if (ready) mine else null),
-                        Crypto.SafetyParty(talk.edPk, talk.xPk, if (ready) theirs else null),
-                    )
-                },
+                safetyNumber,
                 color = Amber,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
@@ -1370,6 +1642,7 @@ fun ThreadPane(
         if (dm && peer != null) {
             LiveLocationButton(session, peer, bump)
         }
+        if (directContact != null) TextButton(onClick = { onCheckIn(directContact) }) { Text("Check in by...") }
         Text("The system screenshot is blocked while Bleep is open. A photograph of the screen still works.", color = Mute, fontSize = 12.sp)
         Row {
             if (dm && peer != null) {
@@ -1416,8 +1689,8 @@ fun ThreadPane(
                 Text(if (m.kind == "voice") "Voice note" else (m.name ?: m.kind), color = TextC, fontSize = 13.sp)
             }
         }
-        LazyColumn(Modifier.weight(1f), reverseLayout = true) {
-            items(msgs.reversed()) { m ->
+        LazyColumn(Modifier.weight(1f), state = messageList, reverseLayout = true) {
+            items(messages, key = { it.id }) { m ->
                 val bg = if (m.fromMe) Color(0xFF203D60) else Paper
                 val hidden = m.viewOnce && !m.fromMe && !m.viewed && !m.deleted
                 BoxWithConstraints(
@@ -1468,6 +1741,16 @@ fun ThreadPane(
                             m.text + (if (m.viewOnce) " · Open once" else "") + (m.reacted?.let { "  $it" } ?: ""),
                             color = TextC,
                         )
+                        if (directContact != null && session.guardianMode != "off" && m.kind == "text" &&
+                            !m.fromMe && !m.viewOnce && dismissedPauses[m.id] != m.text) {
+                            remember(m.text) { Guardian.pause(m.text) }?.let { reason ->
+                                Text("Guardian Pause", color = Amber)
+                                Text(reason, color = TextC, fontSize = 12.sp)
+                                if (!directContact.safetyChanged) TextButton(onClick = { onStartCall(directContact, "audio") }) { Text("Call contact") }
+                                TextButton(onClick = { reviewVerification = true }) { Text("Review contact verification") }
+                                TextButton(onClick = { dismissedPauses[m.id] = m.text }) { Text("Dismiss") }
+                            }
+                        }
                         if (m.kind == "poll" && groupId != null) {
                             val opts = optionsOf(m.pollOptionsJson)
                             val counts = Polls.counts(votesOf(m.pollVotesJson), opts.size)
@@ -1496,6 +1779,12 @@ fun ThreadPane(
                         var expanded by remember(m.id) { mutableStateOf(false) }
                         TextButton(onClick = { expanded = true }) { Text("Actions ⋯", color = Mute, fontSize = 12.sp) }
                         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            if (directContact != null && m.kind == "text" && !m.deleted && !m.viewOnce && (m.expiresAt ?: 0L) == 0L) {
+                                DropdownMenuItem(text = { Text("Create plan") }, onClick = {
+                                    expanded = false
+                                    onPlan(directContact, m)
+                                })
+                            }
                             DropdownMenuItem(
                                 text = { Text(if (m.starred) "Unstar" else "Star") },
                                 onClick = { expanded = false; session.toggleStar(threadKey, m.id); bump() },
@@ -1897,38 +2186,93 @@ fun ChannelsBlock(session: Session, bump: () -> Unit) {
     var open by remember { mutableStateOf<String?>(null) }
     var posts by remember { mutableStateOf(org.json.JSONArray()) }
     var err by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(true) }
+    var refresh by remember { mutableStateOf(0) }
+    var create by remember { mutableStateOf(false) }
+    var creating by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var search by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("") }
+    val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    LaunchedEffect(Unit) {
-        try { rooms = withContext(Dispatchers.IO) { session.channelNames() } } catch (e: Exception) { err = e.message ?: "channels failed" }
+    LaunchedEffect(session.token, refresh, search) {
+        loading = true
+        err = ""
+        try { rooms = withContext(Dispatchers.IO) { session.channelNames(search) } }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { err = e.message ?: "Could not load channels." }
+        finally { loading = false }
+    }
+    fun openChannel(id: String) {
+        open = if (open == id) null else id
+        posts = org.json.JSONArray()
+        if (open == null) return
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { session.channelPosts(id) }
+                if (open == id) posts = result
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { if (open == id) err = e.message ?: "Could not load posts." }
+        }
     }
     Text("A public channel is readable by any Bleep account. The relay stores the text in the clear.", color = Mute, fontSize = 12.sp)
-    Field("Channel name", name) { name = it }
-    TextButton(onClick = {
+    if (message.isNotBlank()) Text(message, color = Mute)
+    if (session.followedChannels.isNotEmpty()) Text("Following", color = TextC, fontSize = 17.sp)
+    session.followedChannels.toList().forEach { (id, label) ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(modifier = Modifier.weight(1f), onClick = { openChannel(id) }) { Text(label) }
+            TextButton(onClick = { session.followedChannels.remove(id); bump() }) { Text("Unfollow") }
+        }
+    }
+    Field("Search channels", query) { query = it.take(40) }
+    TextButton(enabled = !loading, onClick = { if (search == query.trim()) refresh++ else search = query.trim() }) { Text("Search") }
+    if (loading) Text("Loading channels…", color = Mute)
+    else if (rooms.length() == 0 && err.isBlank()) Text("No public channels yet.", color = Mute)
+    TextButton(onClick = { create = !create }) { Text(if (create) "Cancel" else "+ Create channel", color = Amber) }
+    if (create) Field("Channel name", name) { name = it }
+    if (create) TextButton(enabled = name.isNotBlank() && !creating, onClick = {
+        creating = true
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { session.createChannel(name.trim()) }
                 name = ""
-                rooms = withContext(Dispatchers.IO) { session.channelNames() }
+                create = false
+                refresh++
                 bump()
-            } catch (e: Exception) { err = e.message ?: "channel failed" }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { err = e.message ?: "Could not create the channel." }
+            finally { creating = false }
         }
     }) { Text("Create channel", color = Amber) }
     for (i in 0 until rooms.length()) {
         val row = rooms.getJSONObject(i)
-        Text(row.optString("name"), color = TextC, modifier = Modifier.clickable {
-            open = row.optString("id")
-            scope.launch {
-                try { posts = withContext(Dispatchers.IO) { session.channelPosts(open!!) } } catch (e: Exception) { err = e.message ?: "posts failed" }
+        val id = row.optString("id")
+        val label = row.optString("name")
+        if (id in session.followedChannels) continue
+        Row(Modifier.fillMaxWidth().background(Paper, RoundedCornerShape(14.dp)).clickable {
+            openChannel(id)
+        }.heightIn(min = 52.dp).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(32.dp).background(Color(0xFF263F61), RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
+                Text(label.take(1).uppercase(), color = Amber)
             }
-        }.padding(vertical = 8.dp))
+            Text(label, color = TextC, modifier = Modifier.weight(1f))
+            TextButton(onClick = { session.followedChannels[id] = label; bump() }) { Text("Follow") }
+        }
     }
     if (open != null) {
+        TextButton(onClick = {
+            val id = open ?: return@TextButton
+            val link = android.net.Uri.parse(session.boxUrl()).buildUpon().appendPath("app").appendQueryParameter("channel", id).build()
+            context.getSystemService(android.content.ClipboardManager::class.java)
+                ?.setPrimaryClip(android.content.ClipData.newPlainText("Bleep channel", link.toString()))
+            message = "Channel link copied."
+        }) { Text("Copy channel link") }
         for (i in 0 until posts.length()) {
             val p = posts.getJSONObject(i)
             Text(p.optString("name") + " " + p.optString("text"), color = TextC, fontSize = 13.sp)
         }
         Field("Post", post) { post = it }
-        TextButton(onClick = {
+        TextButton(enabled = post.isNotBlank(), onClick = {
             val id = open ?: return@TextButton
             scope.launch {
                 try {
@@ -1939,7 +2283,10 @@ fun ChannelsBlock(session: Session, bump: () -> Unit) {
             }
         }) { Text("Post", color = Amber) }
     }
-    if (err.isNotEmpty()) Text(err, color = Bad)
+    if (err.isNotEmpty()) {
+        Text(err, color = Bad)
+        TextButton(onClick = { refresh++ }) { Text("Refresh channels", color = Amber) }
+    }
 }
 
 fun chatName(p: Peer) = p.nickname?.takeIf { it.isNotBlank() } ?: p.displayName
@@ -2148,7 +2495,7 @@ private fun decodeLinkQr(bitmap: Bitmap): String {
 @Composable
 private fun ActionIcon(label: String, pathData: String, color: Color) {
     val path = remember(pathData) { PathParser().parsePathString(pathData).toPath() }
-    Canvas(Modifier.size(22.dp).semantics { contentDescription = label }) {
+    Canvas(Modifier.size(22.dp).then(if (label.isBlank()) Modifier else Modifier.semantics { contentDescription = label })) {
         scale(size.width / 24f, size.height / 24f, pivot = androidx.compose.ui.geometry.Offset.Zero) {
             drawPath(path, color, style = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }

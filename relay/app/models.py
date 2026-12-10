@@ -31,6 +31,72 @@ class Mailbox(Base):
     last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class BleepNumber(Base):
+    __tablename__ = "bleep_numbers"
+
+    number: Mapped[str] = mapped_column(String(12), primary_key=True)
+    mailbox_id: Mapped[str] = mapped_column(String(64), unique=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class MarketplaceListing(Base):
+    __tablename__ = "marketplace_listings"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    seller_account: Mapped[str] = mapped_column(String(32), index=True)
+    seller_mailbox: Mapped[str] = mapped_column(String(64))
+    title: Mapped[str] = mapped_column(String(90))
+    description: Mapped[str] = mapped_column(Text)
+    category: Mapped[str] = mapped_column(String(20), index=True)
+    price_cents: Mapped[int] = mapped_column(Integer)
+    closed: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Community(Base):
+    __tablename__ = "communities"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(60))
+    name_key: Mapped[str] = mapped_column(String(120), unique=True)
+    description: Mapped[str] = mapped_column(String(400))
+    owner: Mapped[str] = mapped_column(String(32))
+    closed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class CommunityMember(Base):
+    __tablename__ = "community_members"
+    community_id: Mapped[str] = mapped_column(ForeignKey("communities.id", ondelete="CASCADE"), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+
+
+class CommunityPost(Base):
+    __tablename__ = "community_posts"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    community_id: Mapped[str] = mapped_column(ForeignKey("communities.id", ondelete="CASCADE"), index=True)
+    author: Mapped[str] = mapped_column(String(32))
+    author_name: Mapped[str] = mapped_column(String(40))
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    parent_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    removed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class CommunityReport(Base):
+    __tablename__ = "community_reports"
+    post_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reporter: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reason: Mapped[str] = mapped_column(String(400))
+
+
+class CommunityMedia(Base):
+    __tablename__ = "community_media"
+    post_id: Mapped[str] = mapped_column(ForeignKey("community_posts.id", ondelete="CASCADE"), primary_key=True)
+    community_id: Mapped[str] = mapped_column(ForeignKey("communities.id", ondelete="CASCADE"), index=True)
+    mime: Mapped[str] = mapped_column(String(40))
+    data: Mapped[bytes] = mapped_column(LargeBinary)
+    size: Mapped[int] = mapped_column(Integer)
+
+
 class Channel(Base):
     """Public room. Posts are plaintext. The relay can read them."""
 

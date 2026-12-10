@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { BleepLogo } from "../ui/BleepLogo";
 import { CONTACT_EMAIL } from "./contact";
 import { onSiteClick } from "./router";
 
@@ -17,7 +18,7 @@ export function Site({ path }: { path: string }) {
   return (
     <div className="site">
       <header className="site-bar">
-        <a className="wordmark" href="/" onClick={onSiteClick}>Bleep</a>
+        <a className="wordmark" href="/" onClick={onSiteClick}><BleepLogo /></a>
         <button className="iconbtn site-menu" aria-label="Menu" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
           {open ? "×" : "☰"}
         </button>

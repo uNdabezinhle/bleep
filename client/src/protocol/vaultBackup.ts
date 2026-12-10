@@ -16,6 +16,8 @@ type PrfOutputs = AuthenticationExtensionsClientOutputs & { prf?: { enabled?: bo
 
 export const canUseRecoveryPasskey = () =>
   window.isSecureContext && typeof PublicKeyCredential !== "undefined" && Boolean(navigator.credentials);
+export const RECOVERY_KEY_KIND = "recovery-key-v1";
+export const makeVaultRecoveryKey = () => b64e(random());
 
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const context = (row: Omit<VaultBackup, "ciphertext">) =>
@@ -100,4 +102,31 @@ export async function recoverVaultBackup(row: VaultBackup, mailbox: string) {
   } finally {
     secret.fill(0);
   }
+}
+
+function decodeRecoveryKey(value: string): Uint8Array {
+  const clean = value.trim();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(clean)) throw new Error("Enter the complete Bleep recovery key.");
+  const key = b64d(clean);
+  if (key.length !== 32 || b64e(key) !== clean) throw new Error("Invalid Bleep recovery key.");
+  return key;
+}
+
+export function createRecoveryKeyBackup(mailbox: string, value: string, contents: BackupContents): VaultBackup {
+  const secret = decodeRecoveryKey(value);
+  try {
+    const backup = sealVaultBackup({
+      mailbox_id: mailbox, credential_id: RECOVERY_KEY_KIND, salt: b64e(random()), nonce: b64e(freshNonce()),
+    }, secret, contents);
+    if (!ctEq(openVaultBackup(backup, secret, mailbox).seed, b64d(contents.seed))) throw new Error("Backup verification failed.");
+    return backup;
+  } finally { secret.fill(0); }
+}
+
+export function openRecoveryKeyBackup(backup: VaultBackup, mailbox: string, value: string) {
+  if (backup.credential_id !== RECOVERY_KEY_KIND) throw new Error("This backup requires a passkey.");
+  const secret = decodeRecoveryKey(value);
+  try { return openVaultBackup(backup, secret, mailbox); }
+  catch { throw new Error("This recovery key could not open the vault."); }
+  finally { secret.fill(0); }
 }

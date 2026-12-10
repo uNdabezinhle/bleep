@@ -4,6 +4,10 @@
 #   docker compose -f docker-compose.yml -f deploy/compose.public.yml up --build -d
 
 services:
+  relay:
+    environment:
+      BLEEP_PUBLIC_ORIGIN: ${BLEEP_PUBLIC_ORIGIN:-https://${BLEEP_DOMAIN:?set BLEEP_DOMAIN in .env}}
+
   caddy:
     image: caddy:2.10-alpine
     restart: unless-stopped

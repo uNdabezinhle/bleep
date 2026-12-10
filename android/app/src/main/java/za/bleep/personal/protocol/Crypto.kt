@@ -238,7 +238,7 @@ object Crypto {
     }
 
     fun formatShortId(id: String): String {
-        val compact = id.replace("-", "").lowercase()
+        val compact = id.replace("-", "").uppercase()
         return compact.take(4) + "-" + compact.drop(4).take(4)
     }
 

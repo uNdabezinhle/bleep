@@ -61,7 +61,31 @@ class Relay(var base: String = "http://10.0.2.2:8090") {
         val q = ids.take(30).joinToString("&") { "mailbox_id=" + java.net.URLEncoder.encode(it, "UTF-8") }
         return req("GET", "/v1/presence?$q", token = token)
     }
-    fun channels(token: String): JSONObject = req("GET", "/v1/channels", token = token)
+    fun channels(token: String, query: String = ""): JSONObject =
+        req("GET", "/v1/channels?q=" + java.net.URLEncoder.encode(query, "UTF-8"), token = token)
+    fun communityAttachment(token: String, path: String): Pair<String, ByteArray> {
+        val request = Request.Builder().url(base.trimEnd('/') + path).get()
+        headers(token).forEach { (key, value) -> request.addHeader(key, value) }
+        return http.newCall(request.build()).execute().use { response ->
+            val body = response.body ?: error("Attachment unavailable.")
+            val mime = body.contentType()?.toString() ?: error("Attachment unavailable.")
+            require(response.isSuccessful && mime in setOf("image/png", "image/jpeg", "image/webp", "video/mp4")) {
+                "Attachment unavailable."
+            }
+            val max = 4L * 1024 * 1024
+            val source = body.source()
+            require(!source.request(max + 1)) { "Attachment is too large." }
+            mime to source.readByteArray()
+        }
+    }
+    fun uploadCommunityAttachment(token: String, path: String, mime: String, bytes: ByteArray) {
+        val request = Request.Builder().url(base.trimEnd('/') + path)
+            .header("X-Bleep-Region", REGION).header("Authorization", "Bearer $token")
+            .put(bytes.toRequestBody(mime.toMediaType())).build()
+        http.newCall(request).execute().use { response ->
+            check(response.isSuccessful) { "Attachment could not be uploaded." }
+        }
+    }
     fun createChannel(token: String, name: String): JSONObject =
         req("POST", "/v1/channels", JSONObject().put("name", name), token)
     fun channelPosts(token: String, id: String): JSONObject = req("GET", "/v1/channels/$id/posts", token = token)
@@ -113,6 +137,11 @@ class Relay(var base: String = "http://10.0.2.2:8090") {
     fun directory(token: String, q: String): JSONObject = req("GET", AccountRequests.directoryPath(q), token = token)
     fun resolveHandle(token: String, handle: String): JSONObject = req("GET", "/v1/handles/$handle", token = token)
     fun resolveShort(token: String, shortId: String): JSONObject = req("GET", "/v1/ids/$shortId", token = token)
+    fun bleepNumber(token: String): JSONObject = req("GET", "/v1/bleep-numbers/me", token = token)
+    fun setBleepNumber(token: String, enabled: Boolean): JSONObject =
+        req("PUT", "/v1/bleep-numbers/me", JSONObject().put("enabled", enabled), token)
+    fun resolveBleepNumber(token: String, number: String): JSONObject =
+        req("POST", "/v1/bleep-numbers/resolve", JSONObject().put("number", number), token)
     fun dropHandle(token: String): JSONObject = req("DELETE", "/v1/handles", token = token)
     fun changePassword(accountToken: String, body: JSONObject): JSONObject =
         req("POST", "/v1/accounts/password", body, accountToken)

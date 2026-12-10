@@ -24,7 +24,23 @@ or “audited” until that review exists.
 
 A Bleep ID is an Ed25519 + X25519 pair made on the device. An account login is
 an email and a password. The password opens the account. It does not open
-messages. There is no phone number and no OTP.
+messages. Login does not use a phone number or OTP.
+
+The eight-character display ID is shown in uppercase. Lookup remains
+case-insensitive, and the wire value is unchanged.
+
+An optional Bleep number is a 12-digit in-app calling address for a mailbox.
+Authenticated clients read or update their sharing preference at
+`/v1/bleep-numbers/me` with GET or PUT (the PUT body is `{"enabled":true}`
+or `{"enabled":false}`). POST `/v1/bleep-numbers/resolve` takes
+`{"number":"123456789012"}` and returns the same signed identity fields
+as ID lookup for an active, opted-in mailbox. An unavailable number returns
+404 regardless of whether it is unknown, inactive, or hidden. Number
+lookups are exact and rate-limited. A Bleep number cannot call a telephone.
+
+A dialler voice offer adds `bleepNumber` to the sealed call payload. A
+recipient with dialler support checks that it matches their enabled number
+before ringing. Replies use the existing call signalling format.
 
 For an account, the mailbox id and both private keys come from a 16-byte
 device seed made on first setup. The client does not show that seed, and there
@@ -209,6 +225,97 @@ id the client chose and does not mark mailboxes as Chambers. Guardian runs on
 the composer buffer before `seal()` and on inbound plaintext after decrypt. It
 never phones home.
 ## Device linking
+
+### Status and scheduled calls
+
+Status posts, revisions, and deletion markers travel only as sealed
+control messages to accepted contacts. A revision is scoped to the original
+sender and status ID, and keeps the original expiry. A deletion wins over
+an edit and is kept until expiry to suppress out-of-order updates. Older
+clients can still display an original status until it expires.
+
+One-to-one BleepMeet invitations use a sealed `bleep-meeting` control
+message with a stable ID, host and guest mailbox IDs, title, description,
+UTC timestamps in milliseconds, a time-zone ID, call type, revision, and
+cancellation marker. Only the host may update or cancel the event. The
+shared encrypted history carries the calendar between approved devices.
+Joining a scheduled event opens the existing one-to-one call flow.
+RSVPs use a separate sealed `bleep-meeting-rsvp` control message with
+the meeting ID, invitation revision, and response (accepted, tentative, or
+declined, with a timestamp). Older clients ignore tentative RSVP controls.
+In shared history, tentative responses use optional `tentativeAt` on the
+meeting so older clients can still open the event.
+Only the guest can reply. The host ignores replies for cancelled meetings
+and earlier revisions. Rescheduling clears the reply.
+While Bleep is open and unlocked, the client displays a generic reminder
+within 15 minutes of a meeting's start. Opening or dismissing a reminder saves a receipt per event revision in
+that device's encrypted vault. Other reminders wait until the current one
+is handled or no longer applies. This does not
+schedule operating-system notifications while Bleep is closed or locked.
+
+Bleep Plans uses the same meeting invitation. The host's encrypted local
+vault saves the original message ID by meeting ID. The link is not sent or
+included in shared history. Only text added to the description is shared.
+A check-in uses a sealed `bleep-check-in` control with the meeting participants,
+deadline in `start`, `end` one millisecond later, and `checkIn: true`.
+Only the host can send an update, cancel, or add `arrivedAt`. The guest uses
+the revision-bound RSVP to acknowledge the request and separately acknowledge
+arrival. The guest can decline the request or withdraw their confirmation
+before receiving an arrival. A client that knows the guest declined
+suppresses missed-deadline reminders and rejects later arrival updates for
+that check-in. A send records relay acceptance. Acknowledgement is explicit. A
+failed send can be retried. The guest's unlocked app displays the missed
+deadline based on the latest received state. No server timer, background
+notification, or location is used.
+
+Guardian Pause analyses incoming one-to-one text on the device and adds no
+relay fields.
+
+Channel search uses the optional `q` query parameter on `/v1/channels`.
+Following a channel is saved in the current device's encrypted vault.
+The relay does not keep a follower list.
+
+For a live interoperability check, start a fresh disposable relay bound to
+`127.0.0.1` with SQLite in memory and SMTP disabled. In two terminals set
+`BLEEP_ANDROID_INTEROP_RELAY` to the same loopback HTTP URL. Run
+`npm test -- --run src/meetings/delivery.live.test.ts` from `client/` and
+`gradlew testDebugUnitTest --rerun --tests '*MeetingInteropTest'` from
+`android/` concurrently. The tests create throwaway identities and exchange
+sealed messages. Restart the disposable relay before repeating the check
+because the interoperability identities are deterministic test fixtures.
+
+The Marketplace listings pilot (`BLEEP_MARKETPLACE_ENABLED`) uses
+`/v1/marketplace/listings`. Listed prices are integer ZAR cents.
+Authenticated accounts can browse and publish physical-goods listings;
+only the seller's account can close a listing. It has no checkout.
+Bleep Grid and Bleep Match currently run locally and add no relay or
+payment protocol.
+
+The recovery-key pilot (`BLEEP_RECOVERY_KEY_ENABLED`) lets an enrolled web
+device provision a backup after verifying its local PIN. A random 32-byte
+key stays with the user. The relay stores the existing vault backup envelope
+with `credential_id=recovery-key-v1`; it never receives the recovery key.
+After account sign-in, web and Android can decrypt the envelope locally,
+verify the recovered mailbox identity, and enroll with a distinct device
+credential. Shared history continues to use its separate sealed endpoint.
+Only one backup method is stored per account. Chamber history is separate
+and remains locked by its own key and expiry.
+To replace a backup, the web client verifies the candidate locally and
+sends the currently observed version in `expected_nonce`. A stale version
+returns 409 and leaves the stored backup intact.
+
+### Communities pilot
+
+`BLEEP_COMMUNITIES_ENABLED` enables the separate account-scoped
+`/v1/communities` API. Signed-in enrolled devices can preview and search
+communities. Membership is required to publish or comment. Post URLs
+identify the community and post, and readers must sign in. Posts, comments,
+and uploaded media are readable by the relay and are not in mailbox backups.
+Pilot attachments support PNG, JPEG, WebP and MP4 up to 4 MiB each, with
+a 64 MiB storage cap per community. Channels remain independent.
+Community owners can remove content or close their community. Reports are
+available to relay operators at `/v1/communities/ops/reports` with the
+existing ops credential.
 
 After account sign-in, a new device can request a five-minute link for its existing mailbox. Its QR contains the request ID, mailbox ID, and a freshly generated X25519 public key. An active device on that account must explicitly approve the request after verifying its local vault PIN.
 

@@ -4,7 +4,7 @@ function base(): string {
   return (import.meta.env.VITE_RELAY_BASE as string | undefined) || "";
 }
 
-const headers = (token?: string): HeadersInit => {
+const headers = (token?: string): Record<string, string> => {
   const h: Record<string, string> = {
     "content-type": "application/json",
     "X-Bleep-Region": REGION,
@@ -36,6 +36,17 @@ async function req(path: string, init: RequestInit = {}) {
 }
 
 export const api = {
+  marketplace: (token: string, path = "", method = "GET", body?: unknown) =>
+    req("/v1/marketplace/listings" + path, { headers: headers(token), method, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" }),
+  community: (token: string, path = "", method = "GET", body?: unknown) =>
+    req("/v1/communities" + path, { headers: headers(token), method, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" }),
+  uploadCommunityMedia: (token: string, path: string, file: File) =>
+    req("/v1/communities" + path + "/media", { method: "PUT", headers: { ...headers(token), "content-type": file.type }, body: file }),
+  communityMedia: async (token: string, path: string) => {
+    const response = await fetch(base() + "/v1/communities" + path + "/media", { headers: headers(token), cache: "no-store" });
+    if (!response.ok) throw new Error("Attachment unavailable.");
+    return response.blob();
+  },
   health: () => req("/v1/health", { headers: headers() }),
   challenge: () => req("/v1/auth/challenge", { headers: headers() }),
   token: (body: unknown) =>
@@ -64,7 +75,7 @@ export const api = {
   pushKey: (token: string) => req("/v1/push/vapid", { headers: headers(token) }),
   putPush: (token: string, body: unknown) =>
     req("/v1/push", { method: "PUT", headers: headers(token), body: JSON.stringify(body) }),
-  channels: (token: string) => req("/v1/channels", { headers: headers(token) }),
+  channels: (token: string, q = "") => req(`/v1/channels?q=${encodeURIComponent(q)}`, { headers: headers(token) }),
   createChannel: (token: string, name: string) =>
     req("/v1/channels", { method: "POST", headers: headers(token), body: JSON.stringify({ name }) }),
   channelPosts: (token: string, id: string) => req(`/v1/channels/${id}/posts`, { headers: headers(token) }),
@@ -78,6 +89,12 @@ export const api = {
     req(`/v1/handles/${encodeURIComponent(handle)}`, { headers: headers(token) }),
   resolveShort: (token: string, shortId: string) =>
     req(`/v1/ids/${encodeURIComponent(shortId)}`, { headers: headers(token) }),
+  bleepNumber: (token: string) =>
+    req("/v1/bleep-numbers/me", { headers: headers(token), cache: "no-store" }) as Promise<{ number: string | null; enabled: boolean }>,
+  setBleepNumber: (token: string, enabled: boolean) =>
+    req("/v1/bleep-numbers/me", { method: "PUT", headers: headers(token), body: JSON.stringify({ enabled }) }) as Promise<{ number: string | null; enabled: boolean }>,
+  resolveBleepNumber: (token: string, number: string) =>
+    req("/v1/bleep-numbers/resolve", { method: "POST", headers: headers(token), body: JSON.stringify({ number }) }),
   createLogin: (email: string, password: string) =>
     req("/v1/accounts", { method: "POST", headers: headers(), body: JSON.stringify({ email, password }) }),
   loginAccount: (email: string, password: string) =>

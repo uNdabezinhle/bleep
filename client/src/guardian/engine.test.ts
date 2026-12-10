@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { hasExifGps, looksOtp, scanFile, scanText, sniffMime, validLuhn, validSaId } from "./engine";
+import pauseCases from "../../../testdata/guardian-pause.json";
+import { guardianPause, hasExifGps, looksOtp, scanFile, scanText, sniffMime, validLuhn, validSaId } from "./engine";
+
+describe("Guardian Pause", () => {
+  it.each(pauseCases)("classifies %s", (message, expected) => {
+    const alert = guardianPause(message!);
+    if (expected) expect(alert).toContain(expected);
+    else expect(alert).toBeUndefined();
+  });
+});
 
 describe("SA ID checksum", () => {
   it("warns on a passing 13-digit ID", () => {

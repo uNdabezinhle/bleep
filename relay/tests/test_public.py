@@ -13,6 +13,9 @@ def test_channel_is_plaintext_and_presence_is_not_an_oracle():
         posted = c.post(f"/v1/channels/{cid}/posts", json={"text": "hello room", "name": "Ada"}, headers=auth)
         assert posted.status_code == 201, posted.text
         other = {**HDR, "Authorization": f"Bearer {b['token']}"}
+        search = c.get("/v1/channels", params={"q": "BURG"}, headers=other)
+        assert search.json()["items"] == [{"id": cid, "name": "Joburg"}]
+        assert c.get("/v1/channels", params={"q": "%"}, headers=other).json()["items"] == []
         got = c.get(f"/v1/channels/{cid}/posts", headers=other)
         assert got.status_code == 200
         assert got.json()["posts"][0]["text"] == "hello room"

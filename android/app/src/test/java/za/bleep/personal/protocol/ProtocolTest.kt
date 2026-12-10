@@ -142,7 +142,7 @@ class ProtocolTest {
     @Test
     fun handleOrBleepId() {
         assertEquals("k7m2pq9x", Crypto.shortIdFromInput("K7M2-PQ9X"))
-        assertEquals("k7m2-pq9x", Crypto.formatShortId("k7m2pq9x"))
+        assertEquals("K7M2-PQ9X", Crypto.formatShortId("k7m2pq9x"))
         assertEquals(null, Crypto.shortIdFromInput("oooooooo"))
         assertEquals(null, Crypto.handleFromInput("k7m2-pq9x"))
         assertEquals("lebo", Crypto.handleFromInput("@Lebo"))

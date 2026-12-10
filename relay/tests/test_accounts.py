@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi.testclient import TestClient
 
@@ -76,6 +77,31 @@ def test_device_link_requires_active_approval_and_is_consumed_once(monkeypatch):
         assert c.get(path, headers=auth(account_token)).json() == transfer
         linked = sign_in_device(c, account_token, reg, "new", link_id)
         assert linked["device_id"] != device["device_id"]
+        numbers = "/v1/bleep-numbers"
+        linked_headers = auth(linked["token"])
+        assert c.get(f"{numbers}/me", headers=headers).json() == {"number": None, "enabled": False}
+        assert c.get(f"{numbers}/me").status_code == 401
+
+        def enable(device_headers: dict) -> dict:
+            response = c.put(f"{numbers}/me", json={"enabled": True}, headers=device_headers)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(enable, (headers, linked_headers))
+        assert first == second and first["enabled"] is True
+        number = first["number"]
+        assert number.isascii() and number.isdecimal() and len(number) == 12
+        lookup = f"{numbers}/resolve"
+        assert c.post(lookup, json={"number": number}, headers=linked_headers).json()["mailbox_id"] == reg["mailbox_id"]
+        assert c.put(f"{numbers}/me", json={"enabled": False}, headers=linked_headers).json() == {
+            "number": number, "enabled": False,
+        }
+        hidden = c.post(lookup, json={"number": number}, headers=headers)
+        unknown = c.post(lookup, json={"number": "000000000000"}, headers=headers)
+        assert hidden.status_code == unknown.status_code == 404
+        assert hidden.json() == unknown.json()
+        assert enable(headers) == first
         assert c.get(path, headers=auth(account_token)).status_code == 404
         sign_in_device(c, account_token, reg, "replay", link_id, status=409)
 
@@ -106,7 +132,7 @@ def test_device_link_requires_active_approval_and_is_consumed_once(monkeypatch):
         assert c.put(f"{pending}/{key}", json=transfer, headers=headers).status_code == 401
 
 
-def test_fresh_start_keeps_login_and_replaces_only_the_confirmed_mailbox():
+def test_fresh_start_keeps_login_and_replaces_only_the_confirmed_mailbox(monkeypatch):
     with client() as c:
         credentials = {"email": "fresh@example.com", "password": "password1"}
         account = c.post("/v1/accounts", json=credentials, headers=HDR).json()
@@ -121,6 +147,8 @@ def test_fresh_start_keeps_login_and_replaces_only_the_confirmed_mailbox():
 
         old, new = register(), register()
         device = sign_in_device(c, token, old, "old")
+        number_settings = "/v1/bleep-numbers/me"
+        number = c.put(number_settings, json={"enabled": True}, headers=auth(device["token"])).json()["number"]
         assert c.put("/v1/handles", json={"handle": "fresh"}, headers=auth(device["token"])).status_code == 200
         backup_url = "/v1/accounts/vault-backup"
         backup = {"credential_id": "credential", "salt": "A" * 43, "nonce": "B" * 16, "ciphertext": "C" * 80}
@@ -132,11 +160,25 @@ def test_fresh_start_keeps_login_and_replaces_only_the_confirmed_mailbox():
         assert c.get(backup_url, headers=auth(token)).json() == {
             "backup": {**backup, "mailbox_id": old["mailbox_id"]},
         }
+        next_backup = {**backup, "credential_id": "recovery-key-v1", "nonce": "D" * 16}
+        assert c.put(backup_url, json=next_backup, headers=device_headers).status_code == 403
+        from app.config import settings
+
+        monkeypatch.setattr(settings, "bleep_recovery_key_enabled", True)
+        assert c.put(backup_url, json=next_backup, headers=device_headers).status_code == 409
+        assert c.get(backup_url, headers=auth(token)).json()["backup"]["nonce"] == backup["nonce"]
+        rotate = {**next_backup, "expected_nonce": backup["nonce"]}
+        assert c.put(backup_url, json=rotate, headers=device_headers).status_code == 204
+        assert c.put(backup_url, json=rotate, headers=device_headers).status_code == 409
+        assert c.get(backup_url, headers=auth(token)).json()["backup"]["nonce"] == next_backup["nonce"]
         start = {"mailbox_id": old["mailbox_id"], "password": "password1", "confirmation": "START FRESH"}
         sign_in_device(c, token, new, "new", status=401, fresh_start={**start, "password": "wrong-password"})
         sign_in_device(c, token, new, "new", status=400, fresh_start={**start, "confirmation": "NO"})
         sign_in_device(c, token, new, "new", status=409)
         replacement = sign_in_device(c, token, new, "new", fresh_start=start)
+        replacement_headers = auth(replacement["token"])
+        assert c.post("/v1/bleep-numbers/resolve", json={"number": number}, headers=replacement_headers).status_code == 404
+        assert c.get(number_settings, headers=replacement_headers).json() == {"number": None, "enabled": False}
         assert replacement["handle"] == "fresh"
         assert replacement["mailbox_id"] == new["mailbox_id"]
         assert c.get("/v1/accounts/devices", headers=auth(device["token"])).status_code == 401
@@ -233,6 +275,16 @@ def test_device_history_directory_erase():
         assert stale.status_code == 409
 
         two = sign_in_device(c, account["account_token"], reg, "laptop")
+        def write_next(device: dict) -> int:
+            return c.put(
+                "/v1/history",
+                json={"generation": 2, "nonce_b64": nonce, "blob_b64": blob},
+                headers=auth(device["token"]),
+            ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(write_next, (one, two))) == [200, 409]
+        assert c.get("/v1/history", headers=auth(one["token"])).json()["generation"] == 2
         erased = c.post(f"/v1/accounts/devices/{two['device_id']}/erase", headers=auth(one["token"]))
         assert erased.status_code == 200, erased.text
         blocked = c.put(

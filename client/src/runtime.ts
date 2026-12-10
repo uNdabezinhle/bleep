@@ -1,6 +1,6 @@
 import { asAB, b64d, b64e, fromUtf8, utf8 } from "./protocol/bytes";
 import { openDeviceLink, parseDeviceLink, sealDeviceLink, type LinkCode } from "./protocol/deviceLink";
-import { createVerifiedVaultBackup, recoverVaultBackup, type VaultBackup } from "./protocol/vaultBackup";
+import { createRecoveryKeyBackup, createVerifiedVaultBackup, openRecoveryKeyBackup, recoverVaultBackup, type VaultBackup } from "./protocol/vaultBackup";
 import {
   aeadDecrypt,
   aeadEncrypt,
@@ -34,7 +34,8 @@ import {
   type SpkHold,
 } from "./session/session";
 import { emptySnapshot, Vault, profileName } from "./store/vault";
-import type { ChamberMeta, Message, Peer, StatusItem, Thread, VaultSnapshot } from "./types";
+import type { BleepMeeting, ChamberMeta, Message, Peer, StatusItem, Thread, VaultSnapshot } from "./types";
+import { applyMeetingResponse, dueCheckIn, dueMeeting, mergeMeeting, readMeeting, readResponse, readSharedMeeting, sharedMeeting } from "./meetings/schedule";
 import { cycleMute, nextDisappear } from "./chat/prefs";
 import { handleFromInput, peerLabel, publishedHandle, shortIdFromInput } from "./protocol/keys";
 import { iceServers } from "./calls/ice";
@@ -67,6 +68,7 @@ type SharedHist = {
   sessions?: VaultSnapshot["sessions"];
   groups?: VaultSnapshot["groups"];
   statuses?: VaultSnapshot["statuses"];
+  meetings?: VaultSnapshot["meetings"];
   prekeys?: VaultSnapshot["prekeys"];
   settings?: Partial<VaultSnapshot["settings"]>;
   web?: {
@@ -116,6 +118,8 @@ export class Runtime {
   private pc: RTCPeerConnection | null = null;
   private localStream: MediaStream | null = null;
   private pendingOffer: RTCSessionDescriptionInit | null = null;
+  private pendingCallIce: RTCIceCandidateInit[] = [];
+  private callSignals = Promise.resolve();
   private callTimer: number | null = null;
   private labelsReady = false;
   private alertPending = false;
@@ -273,9 +277,25 @@ export class Runtime {
     await api.removeVaultBackup(token);
   }
 
-  async finishSignInWithPasskey(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, backup: VaultBackup, pin: string) {
+  async enableRecoveryKey(pin: string, value: string, expectedVersion?: string) {
+    const snap = this.snap;
+    const token = this.token;
+    const seed = snap?.settings.recoverySeed;
+    if (!snap || !token || !seed || this.locked) throw new Error("Open your vault before setting up recovery.");
+    await this.vault.verifyPin(pin);
+    if (this.locked || this.snap !== snap || this.token !== token) throw new Error("Your vault locked. Unlock it and try again.");
+    const { mailbox_id: _mailbox, ...payload } = createRecoveryKeyBackup(snap.identity.mailboxId, value, {
+      seed, name: snap.identity.displayName, prekeys: snap.prekeys,
+    });
+    await api.saveVaultBackup(token, { ...payload, expected_nonce: expectedVersion });
+    return payload.nonce;
+  }
+
+  async finishSignInWithPasskey(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, backup: VaultBackup, pin: string, recoveryKey?: string) {
     if (!account.mailbox_id || pin.length < 4 || await this.vault.hasVault()) throw new Error("Use an empty browser profile and choose a new vault PIN.");
-    const { seed, identity, prekeys } = await recoverVaultBackup(backup, account.mailbox_id);
+    const { seed, identity, prekeys } = recoveryKey === undefined
+      ? await recoverVaultBackup(backup, account.mailbox_id)
+      : openRecoveryKeyBackup(backup, account.mailbox_id, recoveryKey);
     await this.enroll(identity, account.account_token, account.email, seed, pin, false, undefined, prekeys);
   }
 
@@ -472,6 +492,7 @@ export class Runtime {
       requests: s.requests.filter((r) => !r.chamberInvite),
       blocked: s.blocked,
       sessions: s.sharedSessions ?? {},
+      meetings: Object.fromEntries(Object.entries(s.meetings ?? {}).map(([id, meeting]) => [id, sharedMeeting(meeting)])),
       web: {
         sessions: s.sessions,
         prekeys: s.prekeys,
@@ -560,6 +581,10 @@ export class Runtime {
     this.mergePeers(data.peers);
     foldSharedHistory(s, data.threads, data.messages);
     this.mergeRequests(data.requests);
+    for (const entry of Object.values(data.meetings ?? {})) {
+      const meeting = readSharedMeeting(entry);
+      if (meeting && [meeting.host, meeting.guest].includes(s.identity.mailboxId)) this.keepMeeting(meeting);
+    }
     s.blocked = [...new Set([...(data.blocked ?? []), ...s.blocked])];
     const web = data.web;
     const android = data.android as { ratchets?: Record<string, unknown> } | null | undefined;
@@ -570,7 +595,7 @@ export class Runtime {
     });
     if (web?.prekeys) s.prekeys = web.prekeys;
     if (web?.groups) s.groups = { ...s.groups, ...web.groups };
-    if (web?.statuses) s.statuses = web.statuses;
+    if (web?.statuses) for (const status of web.statuses) this.mergeStatus(status);
     this.keepSettings(web?.settings, generation);
   }
 
@@ -1048,7 +1073,11 @@ export class Runtime {
     }
 
     if (inc.payload.kind === "call") {
-      void this.handleCallPayload(peer, inc.payload);
+      const payload = inc.payload;
+      const snap = this.snap;
+      this.callSignals = this.callSignals.then(async () => {
+        if (this.snap === snap && !this.locked) await this.handleCallPayload(peer, payload);
+      }).catch(() => undefined);
       return true;
     }
 
@@ -1094,25 +1123,55 @@ export class Runtime {
       return true;
     }
 
-    if (inc.payload.kind === "ctrl" && inc.payload.op === "status") {
-      const data = (inc.payload.data as { text?: string; until?: number; mime?: string; name?: string; bytesB64?: string }) || {};
+    if (inc.payload.kind === "ctrl" && (inc.payload.op === "bleep-meeting" || inc.payload.op === "bleep-check-in")) {
+      const meeting = readMeeting(inc.payload.data);
+      if (peer.accepted && meeting?.host === mailboxId && meeting.guest === this.snap.identity.mailboxId &&
+          Boolean(meeting.checkIn) === (inc.payload.op === "bleep-check-in")) {
+        this.keepMeeting({ ...meeting, response: undefined });
+        this.bump();
+      }
+      return true;
+    }
+    if (inc.payload.kind === "ctrl" && inc.payload.op === "bleep-meeting-rsvp") {
+      const data = inc.payload.data as { id?: string; revision?: number; response?: unknown } | undefined;
+      const meeting = typeof data?.id === "string" ? this.snap.meetings?.[data.id] : undefined;
+      const response = readResponse(data?.response);
+      if (peer.accepted && meeting?.host === this.snap.identity.mailboxId && meeting.guest === mailboxId &&
+          response && typeof data?.revision === "number" && response.at <= Date.now() + 300_000) {
+        const next = applyMeetingResponse(meeting, data.revision, response);
+        if (next !== meeting) { this.keepMeeting(next); this.bump(); }
+      }
+      return true;
+    }
+    if (inc.payload.kind === "ctrl" && (inc.payload.op === "status" || inc.payload.op === "status-revision")) {
+      if (!peer.accepted) return true;
+      const isRevision = inc.payload.op === "status-revision";
+      const data = (inc.payload.data as { statusId?: string; revision?: number; deleted?: boolean; text?: string; until?: number; mime?: string; name?: string; bytesB64?: string }) || {};
+      const id = isRevision ? data.statusId : inc.payload.id;
+      const revision = isRevision ? data.revision : 0;
+      if (typeof id !== "string" || id.length > 80 || typeof revision !== "number" ||
+        !Number.isSafeInteger(revision) || revision < (isRevision ? 1 : 0)) return true;
+      const previous = this.snap.statuses.find((s) => s.id === id && s.fromMailbox === mailboxId);
+      if (previous && (previous.deleted || (!data.deleted && (previous.revision ?? 0) >= revision))) return true;
+      const until = Math.min(previous?.until ?? Number.MAX_SAFE_INTEGER, typeof data.until === "number" ? data.until : Number.MAX_SAFE_INTEGER, Date.now() + 86_400_000);
+      if (!Number.isFinite(until) || until <= Date.now()) return true;
       let attachmentId: string | undefined;
-      if (data.bytesB64) {
+      if (data.bytesB64 && !data.deleted) {
         attachmentId = crypto.randomUUID();
         void this.vault.putAttachment(attachmentId, b64d(data.bytesB64), data.mime || "application/octet-stream");
       }
-      this.snap.statuses.unshift({
-        id: inc.payload.id,
+      this.mergeStatus({
+        id,
         fromMailbox: mailboxId,
         fromName: peer.displayName,
-        text: data.text,
+        text: data.deleted ? undefined : data.text,
         attachmentId,
         mime: data.mime,
         name: data.name,
-        at: Date.now(),
-        until: data.until ?? Date.now() + 86_400_000,
+        at: previous?.at ?? Date.now(),
+        until, revision, deleted: !!data.deleted,
       });
-      this.noteAlert("ctrl", { op: "status" });
+      if (!isRevision) this.noteAlert("ctrl", { op: "status" });
       this.bump();
       return true;
     }
@@ -1332,7 +1391,7 @@ export class Runtime {
       try {
         peer = peerFromCode(code);
       } catch {
-        throw new Error("Paste a Bleep ID such as k7m2-pq9x, or a published handle.");
+        throw new Error("Paste a Bleep ID such as K7M2-PQ9X, or a published handle.");
       }
       if (peer.region !== this.snap.settings.region) {
         throw new Error(`Their code is pinned to ${peer.region}. Yours is ${this.snap.settings.region}.`);
@@ -1825,9 +1884,103 @@ export class Runtime {
     this.bump();
   }
 
-  async publishStatus(text: string, file?: { name: string; mime: string; bytes: Uint8Array }): Promise<void> {
+  private mergeStatus(item: StatusItem) {
+    if (!this.snap || item.until <= Date.now()) return;
+    const index = this.snap.statuses.findIndex((s) => s.id === item.id && s.fromMailbox === item.fromMailbox);
+    const previous = this.snap.statuses[index];
+    if (!previous) this.snap.statuses.unshift(item);
+    else if (!previous.deleted && (item.deleted || (item.revision ?? 0) > (previous.revision ?? 0))) {
+      this.snap.statuses[index] = item;
+    }
+  }
+
+  private keepMeeting(meeting: BleepMeeting): void {
+    if (!this.snap) return;
+    const meetings = this.snap.meetings ??= {};
+    meetings[meeting.id] = mergeMeeting(meetings[meeting.id], meeting);
+  }
+
+  async scheduleMeeting(draft: Omit<BleepMeeting, "id" | "host" | "revision" | "cancelled">, id?: string, cancel = false, sourceMessageId?: string) {
+    const snap = this.snap;
+    if (!snap || this.locked || !this.token) throw new Error("Unlock Bleep to manage meetings.");
+    const previous = id ? snap.meetings?.[id] : undefined;
+    if (id && (!previous || previous.host !== snap.identity.mailboxId || previous.cancelled || previous.guest !== draft.guest)) {
+      throw new Error("This meeting cannot be changed.");
+    }
+    if (previous && (previous.checkIn !== draft.checkIn || (previous.checkIn && draft.start !== previous.start))) {
+      throw new Error("This check-in deadline cannot be changed.");
+    }
+    if (draft.arrivedAt !== undefined && (!previous?.checkIn || previous.arrivedAt || previous.response?.choice === "declined" || cancel)) {
+      throw new Error("This check-in has already ended.");
+    }
+    const meeting = readMeeting({ ...draft, response: undefined, id: previous?.id ?? crypto.randomUUID(),
+      host: snap.identity.mailboxId, revision: (previous?.revision ?? -1) + 1, cancelled: cancel });
+    if (!meeting || (!cancel && !meeting.arrivedAt && meeting.start <= Date.now())) throw new Error("Choose a future start and a valid end time.");
+    const peer = snap.peers[meeting.guest];
+    if (!peer?.accepted || peer.blocked || snap.blocked.includes(peer.mailboxId)) throw new Error("Choose an accepted Bleep contact.");
+    await this.seal(peer, { kind: "ctrl", id: crypto.randomUUID(), op: meeting.checkIn ? "bleep-check-in" : "bleep-meeting", data: meeting });
+    if (this.snap !== snap || this.locked) return;
+    this.keepMeeting(meeting);
+    if (!id && sourceMessageId) (snap.planSources ??= {})[meeting.id] = sourceMessageId;
+    this.bump();
+  }
+
+  async confirmCheckIn(id: string) {
+    const meeting = this.snap?.meetings?.[id];
+    if (!meeting?.checkIn || meeting.cancelled || meeting.arrivedAt) throw new Error("This check-in has already ended.");
+    await this.scheduleMeeting({ ...meeting, arrivedAt: Date.now() }, id);
+  }
+
+  async respondToMeeting(id: string, choice: "accepted" | "tentative" | "declined") {
+    const snap = this.snap;
+    const meeting = snap?.meetings?.[id];
+    if (!snap || this.locked || !this.token || !meeting || meeting.cancelled || (!meeting.checkIn && meeting.end <= Date.now()) ||
+        meeting.guest !== snap.identity.mailboxId) throw new Error("This invitation is no longer available.");
+    if (meeting.checkIn && (choice === "tentative" || (meeting.arrivedAt && choice === "declined") ||
+        meeting.response?.choice === "declined")) throw new Error("This check-in response cannot be changed.");
+    const peer = snap.peers[meeting.host];
+    if (!peer?.accepted || peer.blocked || snap.blocked.includes(peer.mailboxId)) throw new Error("The host is unavailable.");
+    const version = meeting.revision;
+    const response = { choice, at: Math.max(Date.now(), (meeting.response?.at ?? 0) + 1) };
+    await this.seal(peer, { kind: "ctrl", id: crypto.randomUUID(), op: "bleep-meeting-rsvp", data: { id, revision: version, response } });
+    if (this.snap !== snap || this.locked) return;
+    const current = snap.meetings?.[id];
+    if (current) this.keepMeeting(applyMeetingResponse(current, version, response));
+    this.bump();
+  }
+
+  nextMeetingReminder(active?: { id: string; revision: number } | null): BleepMeeting | undefined {
+    const snap = this.snap;
+    if (!snap || this.locked || !this.token) return undefined;
+    const receipts = snap.meetingReminders ?? {};
+    const now = Date.now();
+    const meetings = Object.values(snap.meetings ?? {});
+    const current = active ? snap.meetings?.[active.id] : undefined;
+    if (current && current.revision === active?.revision && receipts[current.id] !== current.revision &&
+        !current.cancelled && current.response?.choice !== "declined" &&
+        (current.checkIn ? dueCheckIn(current, snap.identity.mailboxId, now) : current.end > now)) return current;
+    const missed = meetings.filter((item) => receipts[item.id] !== item.revision && dueCheckIn(item, snap.identity.mailboxId, now))
+      .sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
+    return missed[0] ?? dueMeeting(meetings, receipts, now);
+  }
+
+  acknowledgeMeetingReminder(id: string, revision: number): void {
+    const snap = this.snap;
+    if (!snap || this.locked || snap.meetings?.[id]?.revision !== revision) return;
+    (snap.meetingReminders ??= {})[id] = revision;
+    void this.persist();
+  }
+
+  async publishStatus(text: string, file?: { name: string; mime: string; bytes: Uint8Array }, editId?: string): Promise<void> {
     if (!this.snap || !this.token) return;
     const body = text.trim();
+    const previous = editId ? this.snap.statuses.find((s) => s.id === editId && s.fromMailbox === this.snap!.identity.mailboxId && !s.deleted && s.until > Date.now()) : undefined;
+    if (editId && !previous) throw new Error("This status is no longer available.");
+    if (!file && previous?.attachmentId) {
+      const stored = await this.vault.getAttachment(previous.attachmentId);
+      if (!stored) throw new Error("The original attachment is unavailable. Choose a replacement.");
+      file = { name: previous.name ?? "Status", mime: stored.mime, bytes: stored.bytes };
+    }
     if (!body && !file) return;
     if (file && file.bytes.byteLength > 512 * 1024) throw new Error("Keep status files under 512 KB.");
     let attachmentId: string | undefined;
@@ -1836,17 +1989,19 @@ export class Runtime {
       await this.vault.putAttachment(attachmentId, file.bytes, file.mime);
     }
     const item: StatusItem = {
-      id: crypto.randomUUID(),
+      id: previous?.id ?? crypto.randomUUID(),
       fromMailbox: this.snap.identity.mailboxId,
       fromName: this.snap.identity.displayName,
       text: body || undefined,
       attachmentId,
       mime: file?.mime,
       name: file?.name,
-      at: Date.now(),
-      until: Date.now() + 86400_000,
+      at: previous?.at ?? Date.now(),
+      until: previous?.until ?? Date.now() + 86400_000,
+      revision: previous ? (previous.revision ?? 0) + 1 : 0,
     };
-    this.snap.statuses.unshift(item);
+    this.mergeStatus(item);
+    this.bump();
     const peers = Object.values(this.snap.peers).filter((p) => p.accepted && !p.blocked);
     const data: { text?: string; until: number; mime?: string; name?: string; bytesB64?: string } = {
       text: body || undefined,
@@ -1858,9 +2013,25 @@ export class Runtime {
       data.bytesB64 = b64e(file.bytes);
     }
     for (const peer of peers) {
-      await this.seal(peer, { kind: "ctrl", id: item.id, op: "status", data }, { ttl: 86400 });
+      await this.seal(peer, previous ? { kind: "ctrl", id: crypto.randomUUID(), op: "status-revision", data: { ...data, statusId: item.id, revision: item.revision } } :
+        { kind: "ctrl", id: item.id, op: "status", data }, { ttl: Math.max(1, Math.floor((item.until - Date.now()) / 1000)) });
     }
     this.bump();
+  }
+
+  async deleteStatus(id: string): Promise<void> {
+    const snap = this.snap;
+    const previous = snap?.statuses.find((item) => item.id === id && item.fromMailbox === snap.identity.mailboxId && !item.deleted && item.until > Date.now());
+    if (!snap || !this.token || !previous) return;
+    const revision = (previous.revision ?? 0) + 1;
+    this.mergeStatus({ ...previous, text: undefined, attachmentId: undefined, deleted: true, revision });
+    this.bump();
+    const peers = Object.values(snap.peers).filter((peer) => peer.accepted && !peer.blocked);
+    const outcomes = await Promise.allSettled(peers.map((peer) => this.seal(peer, {
+      kind: "ctrl", id: crypto.randomUUID(), op: "status-revision",
+      data: { statusId: id, revision, deleted: true, until: previous.until },
+    }, { ttl: Math.max(1, Math.floor((previous.until - Date.now()) / 1000)) })));
+    if (outcomes.some((outcome) => outcome.status === "rejected")) throw new Error("Removed locally. Some contacts may still see it until it expires.");
   }
 
   async setProfilePhoto(bytes: Uint8Array, mime: string): Promise<void> {
@@ -2195,21 +2366,48 @@ export class Runtime {
     this.bump();
   }
 
-  async startCall(peer: Peer, media: "audio" | "video" = "audio"): Promise<void> {
+  async resolveBleepNumber(number: string): Promise<Peer> {
+    const snap = this.snap;
+    const token = this.token;
+    if (!snap || !token) throw new Error("Unlock Bleep to dial.");
+    const row = await api.resolveBleepNumber(token, number) as Parameters<typeof peerFromRelay>[0] & { handle?: string; short_id?: string };
+    const handle = publishedHandle(row.handle);
+    const peer = peerFromRelay(row, handle ? `@${handle}` : row.short_id?.toUpperCase() || "Bleep user", handle || undefined);
+    if (this.snap !== snap || this.token !== token || this.locked) throw new Error("Unlock Bleep to dial.");
+    if (peer.mailboxId === snap.identity.mailboxId) throw new Error("That is your Bleep number.");
+    if (snap.blocked.includes(peer.mailboxId)) throw new Error("That person is blocked.");
+    const known = snap.peers[peer.mailboxId];
+    if (known && (known.edPk !== peer.edPk || known.xPk !== peer.xPk || mlkemChanged(known.mlkemPk, peer.mlkemPk))) {
+      throw new Error("Safety number changed. Verify it before you call.");
+    }
+    return known ?? peer;
+  }
+
+  async startCall(peer: Peer, media: "audio" | "video" = "audio", bleepNumber?: string): Promise<void> {
     if (!this.snap || !this.token) return;
-    await this.preparePc(peer, media, true);
-    const offer = await this.pc!.createOffer();
-    await this.pc!.setLocalDescription(offer);
-    this.call = { phase: "ringing-out", peer, media, remoteStream: this.call.remoteStream, muted: false };
-    this.callTimer = window.setTimeout(() => void this.missedCall(peer), 30_000);
-    await this.seal(peer, {
-      kind: "call",
-      id: crypto.randomUUID(),
-      phase: "offer",
-      sdp: offer.sdp,
-      media,
-    });
-    this.bump();
+    if (this.call.phase !== "idle") throw new Error("Finish your current call first.");
+    if (this.snap.blocked.includes(peer.mailboxId) || peer.safetyChanged) throw new Error("Calling this contact is unavailable.");
+    if (bleepNumber) upsertPeer(this.snap, peer);
+    try {
+      await this.preparePc(peer, media, true);
+      const offer = await this.pc!.createOffer();
+      await this.pc!.setLocalDescription(offer);
+      this.call = { phase: "ringing-out", peer, media, remoteStream: this.call.remoteStream, muted: false };
+      this.callTimer = window.setTimeout(() => void this.missedCall(peer), 30_000);
+      await this.seal(peer, {
+        kind: "call",
+        id: crypto.randomUUID(),
+        phase: "offer",
+        sdp: offer.sdp,
+        media,
+        bleepNumber,
+      });
+      this.bump();
+    } catch (error) {
+      this.teardownCall();
+      this.bump();
+      throw error;
+    }
   }
 
   async acceptCall(): Promise<void> {
@@ -2217,6 +2415,7 @@ export class Runtime {
     if (!peer || !this.pendingOffer || !this.snap || !this.token) return;
     await this.preparePc(peer, this.call.media, true);
     await this.pc!.setRemoteDescription(this.pendingOffer);
+    await this.flushCallIce();
     const answer = await this.pc!.createAnswer();
     await this.pc!.setLocalDescription(answer);
     this.call.phase = "active";
@@ -2267,22 +2466,31 @@ export class Runtime {
 
   private async handleCallPayload(peer: Peer, p: Extract<Payload, { kind: "call" }>): Promise<void> {
     if (p.phase === "offer" && p.sdp) {
+      if (p.bleepNumber) {
+        const token = this.token;
+        if (!token || this.call.phase !== "idle" || peer.safetyChanged || p.media !== "audio") return;
+        const own = await api.bleepNumber(token).catch(() => null);
+        if (!own?.enabled || own.number !== p.bleepNumber || this.token !== token || this.locked || this.call.phase !== "idle") return;
+      }
       this.pendingOffer = { type: "offer", sdp: p.sdp };
       this.call = { phase: "ringing-in", peer, media: p.media ?? "audio", remoteStream: null, muted: false };
       this.bump();
       return;
     }
+    if (this.call.peer?.mailboxId !== peer.mailboxId) return;
     if (p.phase === "answer" && p.sdp && this.pc) {
       if (this.callTimer) window.clearTimeout(this.callTimer);
       await this.pc.setRemoteDescription({ type: "answer", sdp: p.sdp });
+      await this.flushCallIce();
       this.call.phase = "active";
       this.bump();
       return;
     }
-    if (p.phase === "ice" && p.candidate && this.pc) {
+    if (p.phase === "ice" && p.candidate) {
       try {
         const init = JSON.parse(p.candidate) as RTCIceCandidateInit;
-        await this.pc.addIceCandidate(init);
+        if (this.pc?.remoteDescription) await this.pc.addIceCandidate(init);
+        else if (this.pendingCallIce.length < 32) this.pendingCallIce.push(init);
       } catch {
         /* trickle race */
       }
@@ -2299,6 +2507,11 @@ export class Runtime {
       this.teardownCall();
       this.bump();
     }
+  }
+
+  private async flushCallIce(): Promise<void> {
+    const candidates = this.pendingCallIce.splice(0);
+    for (const candidate of candidates) await this.pc?.addIceCandidate(candidate).catch(() => undefined);
   }
 
   private addCallRow(peer: Peer, text: string, fromMe: boolean): void {
@@ -2348,6 +2561,7 @@ export class Runtime {
     this.localStream?.getTracks().forEach((t) => t.stop());
     this.localStream = null;
     this.pendingOffer = null;
+    this.pendingCallIce = [];
     this.call = { phase: "idle", peer: null, media: "audio", remoteStream: null, muted: false };
   }
 

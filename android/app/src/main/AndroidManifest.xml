@@ -17,6 +17,7 @@
         android:name=".BleepApp"
         android:allowBackup="false"
         android:label="Bleep"
+        android:icon="@drawable/bleep_mark"
         android:supportsRtl="true"
         android:theme="@style/Theme.Bleep"
         android:usesCleartextTraffic="true"

@@ -8,16 +8,24 @@ import { clockOfMinutes, minutesOfClock, tally } from "../special/features";
 import { unlockAlert } from "../special/alertSound";
 import { bleepCode, formatShortId, freshRecoverySeed, freshX } from "../protocol/keys";
 import { b64e } from "../protocol/bytes";
-import { canUseRecoveryPasskey, type VaultBackup } from "../protocol/vaultBackup";
+import { canUseRecoveryPasskey, makeVaultRecoveryKey, RECOVERY_KEY_KIND, type VaultBackup } from "../protocol/vaultBackup";
 import { pairSafety } from "../session/session";
 import { navigate } from "../site/router";
 import { profileName } from "../store/vault";
 import { GuardianReport } from "./Guardian";
 import { SlideTabs } from "./SlideTabs";
-import type { Hit } from "../guardian/engine";
+import { guardianPause, type Hit } from "../guardian/engine";
 import type { Message, Peer, Thread } from "../types";
 
-type Tab = "chats" | "requests" | "status" | "guardian" | "you";
+import { BleepLogo } from "./BleepLogo";
+import { Dialler } from "./Dialler";
+
+import { Communities } from "./Communities";
+import { BleepCalendar } from "./Calendar";
+import { Marketplace } from "./Marketplace";
+import { BleepGames } from "./Games";
+
+type Tab = "chats" | "calls" | "requests" | "updates" | "communities" | "guardian" | "calendar" | "marketplace" | "games" | "you";
 const YOU_SLIDES = ["Profile", "Account", "Lock", "Export", "About", "Danger"] as const;
 type Gate = "boot" | "setup" | "lock" | "app";
 
@@ -48,7 +56,7 @@ const ICON = {
   video: "M4 7h10v10H4z M14 10l6-3v10l-6-3z",
 } as const;
 
-function inList(t: Thread, mode: "chats" | "chambers" | "groups" | "channels"): boolean {
+function inList(t: Thread, mode: "chats" | "chambers" | "groups"): boolean {
   if (mode === "chambers") return t.kind === "chamber";
   if (mode === "groups") return t.kind === "group" && !t.archived;
   return t.kind !== "chamber" && t.kind !== "group" && !t.archived;
@@ -113,10 +121,17 @@ export function App({ path = "/app" }: { path?: string }) {
   const bump = () => setTick((x) => x + 1);
   const [gate, setGate] = useState<Gate>("boot");
   const [signInMailbox, setSignInMailbox] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("chats");
-  const [listMode, setListMode] = useState<"chats" | "chambers" | "groups" | "channels">("chats");
+  const [tab, setTab] = useState<Tab>(() => {
+    const query = new URLSearchParams(location.search);
+    return query.has("community") ? "communities" : query.has("channel") ? "updates" : "chats";
+  });
+  const [listMode, setListMode] = useState<"chats" | "chambers" | "groups">("chats");
   const [starsOnly, setStarsOnly] = useState(false);
   const [leaveId, setLeaveId] = useState<string | null>(null);
+  const [calendarTarget, setCalendarTarget] = useState<string>();
+  const [checkInGuest, setCheckInGuest] = useState<string>();
+  const [planSource, setPlanSource] = useState<Pick<Message, "id" | "threadId">>();
+  const [jumpTo, setJumpTo] = useState<string>();
   const [threadId, setThreadId] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [find, setFind] = useState("");
@@ -125,6 +140,26 @@ export function App({ path = "/app" }: { path?: string }) {
   const [err, setErr] = useState("");
   const [youSlide, setYouSlide] = useState(0);
   const [narrow, setNarrow] = useState(() => window.innerWidth < 840);
+  const [meetingReminder, setMeetingReminder] = useState<{ id: string; revision: number } | null>(null);
+
+  useEffect(() => {
+    if (gate !== "app" || rt.locked) { setCalendarTarget(undefined); setCheckInGuest(undefined); setPlanSource(undefined); setJumpTo(undefined); }
+  }, [gate, rt.locked]);
+  useEffect(() => {
+    if (gate !== "app" || rt.locked || path !== "/app") { setMeetingReminder(null); return; }
+    const check = () => {
+      if (document.visibilityState !== "visible") return;
+      setMeetingReminder((current) => {
+        const reminder = rt.nextMeetingReminder(current);
+        if (reminder?.id === current?.id && reminder?.revision === current?.revision) return current;
+        return reminder ? { id: reminder.id, revision: reminder.revision } : null;
+      });
+    };
+    check();
+    const timer = window.setInterval(check, 15_000);
+    document.addEventListener("visibilitychange", check);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", check); };
+  }, [gate, path, rt.locked, rt.token]);
 
   useEffect(() => {
     rt.onChange = bump;
@@ -188,6 +223,13 @@ export function App({ path = "/app" }: { path?: string }) {
   if (gate === "lock" || rt.locked) return <Lock onDone={() => setGate("app")} onErased={() => setGate("setup")} setErr={setErr} err={err} />;
 
   const snap = rt.snap!;
+  const reminder = meetingReminder ? snap.meetings?.[meetingReminder.id] : undefined;
+  function acknowledgeReminder() {
+    if (!meetingReminder) return;
+    rt.acknowledgeMeetingReminder(meetingReminder.id, meetingReminder.revision);
+    const next = rt.nextMeetingReminder();
+    setMeetingReminder(next ? { id: next.id, revision: next.revision } : null);
+  }
   const q = find.trim().toLowerCase();
   const threads = Object.values(snap.threads)
     .filter((t) => inList(t, listMode))
@@ -215,42 +257,52 @@ export function App({ path = "/app" }: { path?: string }) {
       {rt.notice?.kind === "region" && (
         <div className="banner">{rt.notice.text} Nothing is being sent.</div>
       )}
+      {reminder && reminder.revision === meetingReminder?.revision && !reminder.cancelled &&
+        reminder.response?.choice !== "declined" && (reminder.checkIn ? !reminder.arrivedAt : reminder.end > Date.now()) && (
+          <div className="meeting-reminder" role="status">
+            <span>{reminder.checkIn ? "Check-in deadline passed. No arrival received." : "Upcoming BleepMeet"}</span>
+            <button className="ghost top-action" onClick={() => { setCalendarTarget(reminder.id); setTab("calendar"); acknowledgeReminder(); }}>{reminder.checkIn ? "View check-in" : "View meeting"}</button>
+            <button className="ghost top-action" onClick={acknowledgeReminder}>Dismiss</button>
+          </div>
+      )}
       <div className={frame}>
-        <nav className="dock">
+        <nav className="dock" aria-label="Main navigation">
           {([
             ["chats", "Chats", "M5 6h14v10H8l-3 3z"],
-            ["requests", "Requests", "M4 6h16v12H4z M4 7l8 6 8-6"],
-            ["status", "Status", "M12 6a6 6 0 1 0 0 12 6 6 0 0 0 0-12z"],
-            ["guardian", "Guardian", ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 12l5-3"]],
+            ["updates", "Updates", "M4 12h4l3-7 3 14 3-7h3"],
+            ["communities", "Communities", "M4 5h7v6H4z M13 5h7v6h-7z M4 13h7v6H4z M13 13h7v6h-7z"],
+            ["calls", "Calls", ICON.phone],
             ["you", "You", "M12 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 19c1.5-3 10.5-3 12 0"],
-          ] as const).map(([id, label, d]) => (
-            <button key={id} className={tab === id ? "on" : ""} onClick={() => { setTab(id); if (id !== "chats") setThreadId(null); void rt.poll(); }}>
-              <Icon d={d} />
+          ] as const).map(([id, label, d]) => {
+            const active = tab === id || (id === "chats" && tab === "requests") || (id === "you" && ["guardian", "marketplace", "games"].includes(tab)) || (id === "calls" && tab === "calendar");
+            return <button key={id} className={active ? "on" : ""} aria-current={active ? "page" : undefined} onClick={() => { setTab(id); if (id !== "chats") setThreadId(null); void rt.poll(); }}>
+              <span className="dock-mark"><Icon d={d} />
+                {id === "chats" && snap.requests.length > 0 && <span className="count" aria-label={`${snap.requests.length} requests`}>{snap.requests.length}</span>}
+              </span>
               {label}
-              {id === "requests" && snap.requests.length > 0 && <span className="count">{snap.requests.length}</span>}
-            </button>
-          ))}
+            </button>;
+          })}
         </nav>
         {showList && (
           <aside className="col-list">
             <header className="list-head">
               <div className="grow">
-                <a className="wordmark" href="/" onClick={(e) => { e.preventDefault(); navigate("/"); }}>Bleep</a>
+                <a className="wordmark" href="/" onClick={(e) => { e.preventDefault(); navigate("/"); }}><BleepLogo /></a>
                 <div className={rt.regionOk ? "region" : "region bad"}>{rt.regionOk ? "ZA-JHB" : snap.settings.region}</div>
               </div>
               <button className="iconbtn" aria-label="Lock" onClick={() => rt.lockNow()}>
                 <Icon d="M8 11V8a4 4 0 0 1 8 0v3 M7 11h10v8H7z" />
               </button>
-              <button className="iconbtn primary" aria-label="Add" onClick={() => setAddOpen(true)}>+</button>
+              <button className="ghost top-action" onClick={() => setTab("requests")}>Requests{snap.requests.length > 0 ? ` · ${snap.requests.length}` : ""}</button>
+              <button className="ghost top-action compose-action" onClick={() => setAddOpen(true)}>+ New chat</button>
             </header>
-            <div className="seg" role="tablist" aria-label="Chats">
-              <button className={listMode === "chats" ? "on" : ""} onClick={() => { setListMode("chats"); setThreadId(null); }}>Chats</button>
-              <button className={listMode === "chambers" ? "on" : ""} onClick={() => { setListMode("chambers"); setThreadId(null); }}>Chambers</button>
-              <button className={listMode === "groups" ? "on" : ""} onClick={() => { setListMode("groups"); setThreadId(null); }}>Groups</button>
-              <button className={listMode === "channels" ? "on" : ""} onClick={() => { setListMode("channels"); setThreadId(null); }}>Channels</button>
-              <button className={starsOnly ? "on" : ""} onClick={() => setStarsOnly((v) => !v)}>Starred</button>
+            <div className="seg" role="group" aria-label="Chat filters">
+              <button aria-pressed={listMode === "chats" && !starsOnly} className={listMode === "chats" && !starsOnly ? "on" : ""} onClick={() => { setListMode("chats"); setStarsOnly(false); setThreadId(null); }}>Chats</button>
+              <button aria-pressed={listMode === "chambers" && !starsOnly} className={listMode === "chambers" && !starsOnly ? "on" : ""} onClick={() => { setListMode("chambers"); setStarsOnly(false); setThreadId(null); }}>Chambers</button>
+              <button aria-pressed={listMode === "groups" && !starsOnly} className={listMode === "groups" && !starsOnly ? "on" : ""} onClick={() => { setListMode("groups"); setStarsOnly(false); setThreadId(null); }}>Groups</button>
+              <button aria-pressed={starsOnly} className={starsOnly ? "on" : ""} onClick={() => setStarsOnly((v) => !v)}>Starred</button>
             </div>
-            {listMode !== "chambers" && listMode !== "channels" && (
+            {listMode !== "chambers" && (
               <input
                 className="find"
                 value={find}
@@ -259,7 +311,7 @@ export function App({ path = "/app" }: { path?: string }) {
                 onChange={(e) => setFind(e.target.value)}
               />
             )}
-            {listMode === "channels" ? <ChannelsPane /> : starsOnly ? <div className="list">
+            {starsOnly ? <div className="list">
               {starredMsgs.length === 0 && <div className="empty">No starred messages on this device.</div>}
               {starredMsgs.map((m) => (
                 <button key={m.id} className="row" onClick={() => { setStarsOnly(false); setThreadId(m.threadId); }}>
@@ -306,29 +358,46 @@ export function App({ path = "/app" }: { path?: string }) {
           </aside>
         )}
         {showMain && (
-          <main className="col-main">
+          <main className="col-main" key={tab}>
             {tab === "chats" && (thread ? (
               <ThreadView
                 thread={thread}
+                jumpTo={jumpTo}
+                onJumpUsed={() => setJumpTo(undefined)}
+                onCheckIn={(guest) => { setCheckInGuest(guest); setTab("calendar"); }}
+                onPlan={({ id, threadId }) => { setPlanSource({ id, threadId }); setTab("calendar"); }}
                 onBack={() => setThreadId(null)}
                 onGuardian={(h, text, files, viewOnce) => setHits({ hits: h, text, files, thread, viewOnce })}
               />
             ) : (
               <MeCard />
             ))}
+            {tab === "calls" && rt.token && <Dialler key={rt.token} runtime={rt} token={rt.token} onSchedule={() => setTab("calendar")} />}
+            {tab === "calendar" && <BleepCalendar runtime={rt} targetId={calendarTarget} onTargetOpened={() => setCalendarTarget(undefined)} checkInGuest={checkInGuest} onCheckInOpened={() => setCheckInGuest(undefined)} source={planSource} onSourceUsed={() => setPlanSource(undefined)} onOpenSource={(message) => {
+              setJumpTo(message.id); setThreadId(message.threadId); setListMode("chats"); setTab("chats");
+            }} />}
+            {tab === "marketplace" && rt.token && <Marketplace token={rt.token} />}
+            {tab === "games" && <BleepGames />}
+            {tab === "communities" && rt.token && <Communities token={rt.token} name={snap.identity.displayName} />}
             {tab === "requests" && (
               <div className="pane">
                 <h1 className="pane-title">Requests</h1>
+                <button className="ghost top-action" onClick={() => setTab("chats")}>Back to chats</button>
                 <Requests
                   onAccepted={(id) => { setTab("chats"); setListMode("chats"); setThreadId(id); }}
                   onJoined={(id) => { setTab("chats"); setListMode("groups"); setThreadId(id); }}
                 />
               </div>
             )}
-            {tab === "status" && <div className="pane"><h1 className="pane-title">Status</h1><StatusPane /></div>}
+            {tab === "updates" && <div className="pane updates-pane">
+              <h1 className="pane-title">Updates</h1>
+              <section className="update-section"><h2>Status</h2><StatusPane /></section>
+              <section className="update-section"><h2>Discover channels</h2><ChannelsPane /></section>
+            </div>}
             {tab === "guardian" && (
               <div className="pane you">
                 <h1 className="pane-title">Guardian</h1>
+                <button className="ghost top-action" onClick={() => setTab("you")}>Back to You</button>
                 <GuardianReport
                   onChats={() => setTab("chats")}
                   onJump={(id) => {
@@ -346,6 +415,12 @@ export function App({ path = "/app" }: { path?: string }) {
             {tab === "you" && (
               <div className="pane you">
                 <h1 className="pane-title">You</h1>
+                <div className="calendar-tools" aria-label="Bleep tools">
+                  <button className="ghost top-action" onClick={() => setTab("calendar")}>Calendar</button>
+                  <button className="ghost top-action" onClick={() => setTab("marketplace")}>Marketplace</button>
+                  <button className="ghost top-action" onClick={() => setTab("games")}>Games</button>
+                  <button className="ghost top-action" onClick={() => setTab("guardian")}>Guardian</button>
+                </div>
                 <SettingsPane slide={youSlide} onSlide={setYouSlide} onErased={() => setGate("setup")} />
               </div>
             )}
@@ -533,6 +608,7 @@ function RegisterFlow({
           }}
         >
           <div className="chip">ZA-JHB</div>
+          <BleepLogo />
           <h1>{signInAccount ? "Set up this device" : mode === "signin" ? "Sign in" : mode === "reset" ? "New password" : "Create an account"}</h1>
           {mode !== "reset" && !signInAccount && (
             <>
@@ -726,9 +802,17 @@ function ThreadView({
   thread,
   onBack,
   onGuardian,
+  jumpTo,
+  onJumpUsed,
+  onCheckIn,
+  onPlan,
 }: {
   thread: Thread;
   onBack: () => void;
+  jumpTo?: string;
+  onJumpUsed: () => void;
+  onCheckIn: (guest: string) => void;
+  onPlan: (message: Message) => void;
   onGuardian: (h: Hit[], text: string, files: FileBits[], viewOnce: boolean) => void;
 }) {
   const snap = rt.snap!;
@@ -738,6 +822,7 @@ function ThreadView({
   const [viewOnce, setViewOnce] = useState(false);
   const [recOn, setRecOn] = useState(false);
   const [menu, setMenu] = useState(false);
+  const directContact = thread.kind === "dm" && peer?.accepted && !peer.blocked && !snap.blocked.includes(peer.mailboxId) ? peer : undefined;
   const [leaveAsk, setLeaveAsk] = useState(false);
   const [mediaOpen, setMediaOpen] = useState(false);
   const [laterOpen, setLaterOpen] = useState(false);
@@ -754,6 +839,14 @@ function ThreadView({
     thread.unread = 0;
     rt.bump();
   }, [msgs.length, thread]);
+
+  useEffect(() => {
+    if (!jumpTo) return;
+    const target = document.getElementById(`message-${jumpTo}`);
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "center" });
+    onJumpUsed();
+  }, [jumpTo, thread.id]);
 
   const send = async (files: FileBits[] = []) => {
     try {
@@ -800,6 +893,7 @@ function ThreadView({
             <h3>{thread.title}</h3>
             <div className="actions">
               <button onClick={() => { setMenu(false); setMediaOpen(true); }}>Photos and files</button>
+              {directContact && <button onClick={() => onCheckIn(directContact.mailboxId)}>Check in by...</button>}
             </div>
             {peer && thread.kind !== "chamber" && (
               <SafetyMenu
@@ -861,6 +955,10 @@ function ThreadView({
             key={m.id}
             msg={m}
             mine={m.fromMe}
+            onPlan={directContact && m.kind === "text" && !m.deleted && !m.viewOnce && !m.expiresAt ? () => onPlan(m) : undefined}
+            pause={directContact && snap.settings.guardianMode !== "off" && !m.fromMe && !m.deleted && !m.viewOnce && m.kind === "text" ? guardianPause(m.text) : undefined}
+            onCall={directContact && !directContact.safetyChanged ? () => rt.startCall(directContact, "audio") : undefined}
+            onVerify={() => setMenu(true)}
             onReply={() => {
               if (m.deleted || m.kind === "system") return;
               thread.replyTo = m.id;
@@ -1056,40 +1154,98 @@ function LiveLocation({ thread }: { thread: Thread }) {
 function ChannelsPane() {
   const [items, setItems] = useState<{ id: string; name: string }[]>([]);
   const [name, setName] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(() => {
+    const channel = new URLSearchParams(location.search).get("channel");
+    return channel && /^[a-f0-9]{16}$/.test(channel) ? channel : null;
+  });
+  const [channelName, setChannelName] = useState("");
+  const [query, setQuery] = useState("");
+  const [message, setMessage] = useState("");
   const [posts, setPosts] = useState<{ id: string; name: string; text: string }[]>([]);
   const [text, setText] = useState("");
   const [err, setErr] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [showCreate, setShowCreate] = useState(false);
   const load = () => {
     if (!rt.token) return;
-    void api.channels(rt.token).then((body) => {
+    setLoading(true);
+    setErr("");
+    void api.channels(rt.token, query).then((body) => {
       setItems((body as { items: { id: string; name: string }[] }).items ?? []);
-    }).catch((e) => setErr((e as Error).message));
+    }).catch((e) => setErr((e as Error).message)).finally(() => setLoading(false));
   };
   useEffect(load, []);
   useEffect(() => {
     if (!open || !rt.token) return;
+    let current = true;
+    setPosts([]);
+    setChannelName("");
     void api.channelPosts(rt.token, open).then((body) => {
-      setPosts((body as { posts: { id: string; name: string; text: string }[] }).posts ?? []);
-    }).catch((e) => setErr((e as Error).message));
+      if (current) {
+        setChannelName(body.name);
+        setPosts((body as { posts: { id: string; name: string; text: string }[] }).posts ?? []);
+      }
+    }).catch((e) => { if (current) setErr((e as Error).message); });
+    return () => { current = false; };
   }, [open]);
+  const followed = rt.snap?.followedChannels ?? {};
+  function follow(id: string, label: string) {
+    const snap = rt.snap;
+    if (!snap) return;
+    const next = { ...snap.followedChannels };
+    if (id in next) delete next[id];
+    else next[id] = label;
+    snap.followedChannels = next;
+    rt.bump();
+  }
   return (
-    <div className="list" style={{ padding: 12 }}>
+    <div className="channel-discovery">
       <p className="note">A public channel is readable by any Bleep account. The relay stores the text in the clear.</p>
-      {err && <p className="warn">{err}</p>}
-      <form onSubmit={(e) => {
+      {message && <p role="status">{message}</p>}
+      {Object.keys(followed).length > 0 && <section><h3>Following</h3>
+        {Object.entries(followed).map(([id, label]) => <div className="channel-follow-row" key={id}>
+          <button className="row discovery-row" onClick={() => setOpen(id)}>{label}</button>
+          <button className="ghost top-action" onClick={() => follow(id, label)}>Unfollow</button>
+        </div>)}
+      </section>}
+      <form className="channel-form" onSubmit={(e) => { e.preventDefault(); load(); }}>
+        <input aria-label="Search channels" placeholder="Search channels" maxLength={40} value={query} onChange={(e) => setQuery(e.target.value)} />
+        <button className="ghost top-action" disabled={loading}>Search</button>
+      </form>
+      {err && <p className="warn" role="alert">{err} <button type="button" className="ghost top-action" onClick={load}>Refresh channels</button></p>}
+      {loading && <p className="note" role="status">Loading channels…</p>}
+      {!loading && !err && items.length === 0 && <p className="note">No public channels yet.</p>}
+      {items.filter((ch) => !(ch.id in followed)).map((ch) => (
+        <div className="channel-follow-row" key={ch.id}>
+          <button type="button" className="row discovery-row" aria-expanded={open === ch.id} onClick={() => setOpen(open === ch.id ? null : ch.id)}>
+            <span className="channel-mark" aria-hidden="true">{ch.name.slice(0, 1).toUpperCase()}</span><span className="grow">{ch.name}</span>
+          </button>
+          <button className="ghost top-action" onClick={() => follow(ch.id, ch.name)}>Follow</button>
+        </div>
+      ))}
+      <button type="button" className="ghost top-action" aria-expanded={showCreate} onClick={() => setShowCreate(!showCreate)}>+ Create channel</button>
+      {showCreate && <form className="channel-form" onSubmit={(e) => {
         e.preventDefault();
-        if (!rt.token || !name.trim()) return;
-        void api.createChannel(rt.token, name.trim()).then(() => { setName(""); load(); }).catch((ex) => setErr((ex as Error).message));
+        if (!rt.token || !name.trim() || creating) return;
+        setCreating(true);
+        void api.createChannel(rt.token, name.trim()).then(() => { setName(""); setShowCreate(false); load(); })
+          .catch((ex) => setErr((ex as Error).message)).finally(() => setCreating(false));
       }}>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Channel name" aria-label="Channel name" />
-        <button className="ghost" type="submit">Create channel</button>
-      </form>
-      {items.map((ch) => (
-        <button key={ch.id} type="button" className="row" onClick={() => setOpen(ch.id)}>{ch.name}</button>
-      ))}
+        <button className="ghost top-action" type="submit" disabled={creating || !name.trim()}>Create</button>
+      </form>}
       {open && (
-        <div>
+        <div className="channel-posts" key={open}>
+          <h3>{channelName || items.find((channel) => channel.id === open)?.name || "Channel"}</h3>
+          {channelName && <button className="ghost top-action" onClick={async () => {
+            try {
+              const url = new URL("/app", location.origin);
+              url.searchParams.set("channel", open);
+              await navigator.clipboard.writeText(url.href);
+              setMessage("Channel link copied.");
+            } catch { setErr("Could not copy the channel link."); }
+          }}>Copy channel link</button>}
           {posts.map((p) => <p key={p.id}><b>{p.name}</b> {p.text}</p>)}
           <form onSubmit={(e) => {
             e.preventDefault();
@@ -1151,7 +1307,7 @@ function CallOverlay() {
 }
 
 function Bubble({
-  msg, mine, onReply, onReact, onDel, onDelAll, onOpenHeld, onEdit, onStar, onVote, onClosePoll,
+  msg, mine, onReply, onReact, onDel, onDelAll, onOpenHeld, onEdit, onStar, onVote, onClosePoll, onPlan, pause, onCall, onVerify,
 }: {
   msg: Message;
   mine: boolean;
@@ -1164,7 +1320,13 @@ function Bubble({
   onStar: () => void;
   onVote: (option: number) => void;
   onClosePoll: () => void;
+  onPlan?: () => void;
+  pause?: string;
+  onCall?: () => Promise<void>;
+  onVerify?: () => void;
 }) {
+  const [dismissedPause, setDismissedPause] = useState<string>();
+  const [callError, setCallError] = useState("");
   const onceHidden = Boolean(msg.viewOnce && !msg.viewed && !mine && !msg.deleted);
   const [url, setUrl] = useState<string | null>(null);
   const hold = useRef(0);
@@ -1190,6 +1352,7 @@ function Bubble({
   };
   return (
     <div
+      id={`message-${msg.id}`} tabIndex={-1}
       className={"bubble" + (mine ? " me" : "") + (msg.kind === "voice" && url && !msg.deleted ? " voice" : "")}
       title="Press and hold to reply"
       onContextMenu={(e) => {
@@ -1247,6 +1410,19 @@ function Bubble({
           )}
         </>
       )}
+      {pause && dismissedPause !== msg.text && <aside className="guardian-pause">
+        <strong>Guardian Pause</strong>
+        <p>{pause}</p>
+        <div className="guardian-pause-actions">
+          {onCall && <button className="ghost" onClick={() => {
+            setCallError("");
+            void onCall().catch((error: Error) => setCallError(error.message));
+          }}>Call contact</button>}
+          {onVerify && <button className="ghost" onClick={onVerify}>Review contact verification</button>}
+          <button className="ghost" onClick={() => setDismissedPause(msg.text)}>Dismiss</button>
+        </div>
+        {callError && <p role="status" className="warn">{callError}</p>}
+      </aside>}
       <div className="at">
         {fmtTime(msg.at)} {msg.reacted ?? ""} <Receipt status={msg.status} />
         <details className="message-actions" onKeyDown={(event) => {
@@ -1261,6 +1437,7 @@ function Bubble({
         }}>
           <summary aria-label="Message options" title="Message options">⋯</summary>
           <div>
+        {onPlan && <button className="ghost" onClick={onPlan}>Create plan</button>}
         <button className="iconbtn tiny" aria-label={msg.starred ? "Unstar" : "Star"} onClick={onStar}>{msg.starred ? "★" : "☆"}</button>
         <button className="iconbtn tiny" aria-label="Reply" onClick={onReply}>↩</button>
         <button className="iconbtn tiny" aria-label="React" onClick={() => onReact("👍")}>👍</button>
@@ -1438,11 +1615,33 @@ function StatusPane() {
   const [file, setFile] = useState<FileBits | null>(null);
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [err, setErr] = useState("");
+  const [editing, setEditing] = useState<string | null>(null);
+  const [composing, setComposing] = useState(false);
+  const [opened, setOpened] = useState<{ id: string; from: string } | null>(null);
+  const [viewed, setViewed] = useState<Set<string>>(() => new Set());
+  const [busy, setBusy] = useState(false);
   const snap = rt.snap!;
-  const live = snap.statuses.filter((s) => s.until > Date.now());
+  const live = snap.statuses.filter((s) => !s.deleted && s.until > Date.now()).sort((a, b) => b.at - a.at);
+  const own = live.filter((s) => s.fromMailbox === snap.identity.mailboxId);
+  const others = live.filter((s) => s.fromMailbox !== snap.identity.mailboxId && !snap.blocked.includes(s.fromMailbox));
+  const statusKey = (s: typeof live[number]) => `${s.fromMailbox}/${s.id}/${s.revision ?? 0}`;
+  const selected = live.find((s) => s.id === opened?.id && s.fromMailbox === opened?.from);
+  const open = (s: typeof live[number]) => {
+    setOpened({ id: s.id, from: s.fromMailbox });
+    setViewed((seen) => new Set(seen).add(statusKey(s)));
+  };
+  function statusRow(s: typeof live[number]) {
+    return <button key={statusKey(s)} className="row discovery-row status-row" onClick={() => open(s)}>
+      <span className={viewed.has(statusKey(s)) ? "status-ring seen" : "status-ring"}>
+        <Face id={snap.peers[s.fromMailbox]?.avatarId} letter={s.fromName} />
+      </span>
+      <span className="grow"><strong>{s.fromName}</strong><br /><time className="note" dateTime={new Date(s.at).toISOString()}>{fmtTime(s.at)}</time></span>
+      <span aria-hidden="true">›</span>
+    </button>;
+  }
   const share = (anyway = false) => {
     const body = text.trim();
-    if (!body && !file) return;
+    if (busy || (!body && !file && !editing)) return;
     const peers = Object.values(snap.peers).filter((p) => p.accepted && !p.blocked);
     if (!anyway) {
       const found = rt.previewHits(body, file ? [file] : [], peers);
@@ -1451,18 +1650,24 @@ function StatusPane() {
         return;
       }
     }
-    void rt.publishStatus(body, file ?? undefined).then(() => {
+    setBusy(true);
+    void rt.publishStatus(body, file ?? undefined, editing ?? undefined).then(() => {
       setText("");
       setFile(null);
       setHits(null);
       setErr("");
-    }).catch((e) => setErr((e as Error).message));
+      setComposing(false);
+      setEditing(null);
+    }).catch((e) => setErr((e as Error).message)).finally(() => setBusy(false));
   };
   return (
     <div className="settings">
-      <section>
-        <h3>Your status</h3>
-        <p className="note">Text, a photo, a voice note, or a file. Sealed to accepted peers for 24 hours. No viewer list. Chambers do not publish Status.</p>
+      <button className="row discovery-row status-row" onClick={() => { setEditing(null); setText(""); setFile(null); setComposing(true); }}>
+        <span className="channel-mark" aria-hidden="true">+</span><span className="grow"><strong>Add status</strong><br /><span className="note">Shared with accepted contacts for 24 hours</span></span>
+      </button>
+      {err && <p className="warn" role="alert">{err}</p>}
+      {composing && <section className="status-composer">
+        <h3>{editing ? "Edit status" : "New status"}</h3>
         <textarea value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Status" style={{ width: "100%", background: "var(--ink)", border: "1px solid var(--rule)", borderRadius: 8, padding: 8 }} />
         <label className="ghost" style={{ display: "inline-block", marginTop: 8 }}>
           Add photo, voice, or file
@@ -1489,9 +1694,9 @@ function StatusPane() {
             <button type="button" className="ghost" onClick={() => setFile(null)}>Remove</button>
           </p>
         )}
-        {err && <p className="warn">{err}</p>}
-        <button className="primary" onClick={() => share(false)}>Share for 24h</button>
-      </section>
+        <button className="primary" disabled={busy} onClick={() => share(false)}>{editing ? "Save changes" : "Share status"}</button>
+        <button className="ghost" disabled={busy} onClick={() => { setComposing(false); setEditing(null); setHits(null); }}>Cancel</button>
+      </section>}
       {hits && (
         <div className="sheet">
           <div className="panel">
@@ -1507,14 +1712,29 @@ function StatusPane() {
           </div>
         </div>
       )}
-      {live.map((s) => (
-        <section key={s.id}>
-          <div className="name">{s.fromName}</div>
-          {s.text && <div>{s.text}</div>}
-          {s.attachmentId && <HeldMedia id={s.attachmentId} mime={s.mime} name={s.name} />}
-          <div className="note">until {new Date(s.until).toLocaleString()}</div>
-        </section>
-      ))}
+      {own.length > 0 && <section><h3>Your status</h3>{own.map(statusRow)}</section>}
+      <section><h3>Recent updates</h3>
+        {others.filter((s) => !viewed.has(statusKey(s))).map(statusRow)}
+        {!others.some((s) => !viewed.has(statusKey(s))) && <p className="note">No new updates.</p>}
+      </section>
+      {others.some((s) => viewed.has(statusKey(s))) && <section><h3>Viewed updates</h3>{others.filter((s) => viewed.has(statusKey(s))).map(statusRow)}</section>}
+      {selected && <div className="sheet" onKeyDown={(e) => { if (e.key === "Escape") setOpened(null); }}>
+        <article className="panel status-viewer" role="dialog" aria-modal="true" aria-label={`Status from ${selected.fromName}`}>
+          <div className="pane-heading"><h3>{selected.fromName}</h3><button autoFocus className="ghost" onClick={() => setOpened(null)}>Close</button></div>
+          {selected.text && <p>{selected.text}</p>}
+          {selected.attachmentId && <HeldMedia id={selected.attachmentId} mime={selected.mime} name={selected.name} />}
+          {selected.fromMailbox === snap.identity.mailboxId && <div className="actions">
+            <button className="ghost" onClick={() => {
+              setEditing(selected.id); setText(selected.text ?? ""); setFile(null); setComposing(true); setOpened(null);
+            }}>Edit status</button>
+            <button className="ghost" onClick={() => {
+              if (!window.confirm("Delete this status?")) return;
+              setOpened(null);
+              void rt.deleteStatus(selected.id).catch((e: Error) => setErr(e.message));
+            }}>Delete status</button>
+          </div>}
+        </article>
+      </div>}
     </div>
   );
 }
@@ -1729,6 +1949,7 @@ function LinkDevice({ account, onDone, onCancel }: {
   const [backup, setBackup] = useState<File | null>(null);
   const [recoveryBackup, setRecoveryBackup] = useState<VaultBackup | null>(null);
   const [showPasskey, setShowPasskey] = useState(false);
+  const [recoveryKey, setRecoveryKey] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [freshStart, setFreshStart] = useState(false);
   const [freshName, setFreshName] = useState("");
@@ -1739,7 +1960,6 @@ function LinkDevice({ account, onDone, onCancel }: {
     secret: Uint8Array; identityKey: string; transfer: string;
   } | null>(null);
   useEffect(() => {
-    if (!canUseRecoveryPasskey()) return;
     let current = true;
     void api.vaultBackup(account.account_token).then((result: { backup: VaultBackup | null }) => {
       if (current) setRecoveryBackup(result.backup);
@@ -1828,25 +2048,30 @@ function LinkDevice({ account, onDone, onCancel }: {
           </form>
         ) : (
           <>
-            {recoveryBackup && (
+            {recoveryBackup && (recoveryBackup.credential_id === RECOVERY_KEY_KIND || canUseRecoveryPasskey()) && (
               <section>
-                <button type="button" className="primary" disabled={busy} onClick={() => { setShowPasskey(!showPasskey); setError(""); }}>Recover with passkey</button>
+                <button type="button" className="primary" disabled={busy} onClick={() => { setShowPasskey(!showPasskey); setError(""); }}>
+                  {recoveryBackup.credential_id === RECOVERY_KEY_KIND ? "Recover with a recovery key" : "Recover with passkey"}
+                </button>
                 {showPasskey && <form onSubmit={async (e) => {
                   e.preventDefault();
                   if (busy) return;
                   setBusy(true);
                   setError("");
                   try {
-                    await rt.finishSignInWithPasskey(account, recoveryBackup, pin);
+                    await rt.finishSignInWithPasskey(account, recoveryBackup, pin,
+                      recoveryBackup.credential_id === RECOVERY_KEY_KIND ? recoveryKey : undefined);
                     onDone();
                   } catch (ex) {
                     setError((ex as Error).message || "Could not open your backup.");
                   } finally {
+                    setRecoveryKey("");
                     setBusy(false);
                   }
                 }}>
+                  {recoveryBackup.credential_id === RECOVERY_KEY_KIND && <label>Recovery key <input type="password" autoComplete="off" spellCheck={false} required value={recoveryKey} onChange={(e) => setRecoveryKey(e.target.value)} /></label>}
                   <label>New vault PIN <input type="password" value={pin} minLength={4} required onChange={(e) => setPin(e.target.value)} /></label>
-                  <button className="ghost" disabled={busy}>{busy ? "Opening backup…" : "Use passkey and open chats"}</button>
+                  <button className="ghost" disabled={busy}>{busy ? "Opening backup…" : "Open backed-up chats"}</button>
                 </form>}
               </section>
             )}
@@ -1933,18 +2158,54 @@ function LinkQrCamera({ onRead }: { onRead: (code: string) => void }) {
 
 function PasskeyRecovery() {
   const [ready, setReady] = useState<boolean | null>(null);
+  const [keyAllowed, setKeyAllowed] = useState(false);
+  const [keyMethod, setKeyMethod] = useState(false);
+  const [version, setVersion] = useState<string | undefined>();
+  const [newKey, setNewKey] = useState("");
+  const [keyCheck, setKeyCheck] = useState("");
   const [pin, setPin] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     const token = rt.token;
-    if (token) void api.vaultBackupStatus(token).then((result: { ready: boolean }) => setReady(result.ready))
+    if (token) void api.vaultBackupStatus(token).then((result: { ready: boolean; allows_recovery_key?: boolean; method?: string; version?: string }) => {
+      setReady(result.ready);
+      setKeyAllowed(!!result.allows_recovery_key);
+      setKeyMethod(result.method === "recovery-key");
+      setVersion(result.version ?? undefined);
+    })
       .catch(() => setError("Could not check your recovery backup."));
   }, []);
   return (
     <section>
-      <h3>Passkey recovery</h3>
-      <p className="note">{ready === true ? "Your encrypted backup is ready. On a new browser, sign in and choose Recover with passkey." : "Set up an encrypted backup now so you can open shared chats on a new browser using your passkey."}</p>
+      <h3>Vault recovery</h3>
+      <p className="note">{ready === true ? `Your encrypted backup is ready. Sign in on a new device and recover with ${keyMethod ? "your recovery key" : "your passkey"}.` : "Set up an encrypted backup for use when you don’t have another unlocked device."}</p>
+      {ready !== null && keyAllowed && (!ready || version) && <details onToggle={(e) => {
+        if (!e.currentTarget.open) { setNewKey(""); setKeyCheck(""); }
+      }}>
+        <summary>{ready ? "Replace backup with a new recovery key" : "Set up a recovery key"}</summary>
+        {!newKey ? <button className="ghost" type="button" onClick={() => setNewKey(makeVaultRecoveryKey())}>Generate recovery key</button> :
+          <form onSubmit={async (e) => {
+            e.preventDefault();
+            if (busy || keyCheck.trim() !== newKey) return;
+            setBusy(true);
+            setError("");
+            try {
+              const next = await rt.enableRecoveryKey(pin, newKey, version);
+              setKeyMethod(true); setReady(true); setNewKey(""); setKeyCheck("");
+              setVersion(next);
+            }
+            catch (ex) { setError((ex as Error).message); }
+            finally { setPin(""); setBusy(false); }
+          }}>
+            <p className="note">Save this key in a password manager or on paper. Anyone who has the key and can sign in to your account can open your vault.</p>
+            {ready && <p className="warn">Saving a new key replaces your current recovery method. Keep the current method until the new backup is saved.</p>}
+            <code style={{ overflowWrap: "anywhere" }}>{newKey}</code>
+            <label>Re-enter the saved key <input autoComplete="off" type="password" required value={keyCheck} onChange={(e) => setKeyCheck(e.target.value)} /></label>
+            <label>Vault PIN <input type="password" minLength={4} required value={pin} onChange={(e) => setPin(e.target.value)} /></label>
+            <button className="ghost" disabled={busy || keyCheck.trim() !== newKey}>Verify and save backup</button>
+          </form>}
+      </details>}
       {ready !== null && (ready || canUseRecoveryPasskey()) && <details>
         <summary>{ready ? "Remove recovery backup" : "Set up recovery"}</summary>
         <form onSubmit={async (e) => {
@@ -1956,6 +2217,7 @@ function PasskeyRecovery() {
             if (ready) await rt.disablePasskeyRecovery(pin);
             else await rt.enablePasskeyRecovery(pin);
             setReady(!ready);
+            if (ready) setVersion(undefined);
           } catch (ex) {
             setError((ex as Error).message || "Recovery setup could not be completed.");
           } finally {
@@ -2297,7 +2559,7 @@ function AddPerson({ onClose, onGroup, onSent }: { onClose: () => void; onGroup:
         ))}
         <p className="note">A hit is a published handle. Email is not searchable.</p>
         <label>Bleep ID or handle</label>
-        <textarea value={code} onChange={(e) => setCode(e.target.value)} rows={2} placeholder="k7m2-pq9x or @lebo" style={{ width: "100%", background: "var(--ink)", border: "1px solid var(--rule)", borderRadius: 8, padding: 8 }} />
+        <textarea value={code} onChange={(e) => setCode(e.target.value)} rows={2} placeholder="K7M2-PQ9X or @lebo" style={{ width: "100%", background: "var(--ink)", border: "1px solid var(--rule)", borderRadius: 8, padding: 8 }} />
         <label>First message (they will see a request)</label>
         <input value={hello} onChange={(e) => setHello(e.target.value)} />
         {err && <p className="warn">{err}</p>}

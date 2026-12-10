@@ -1,0 +1,19 @@
+# Optional: host Postfix accepts submission only on the Docker bridge gateway.
+services:
+  relay:
+    environment:
+      SMTP_HOST: ${BLEEP_SMTP_HOSTNAME:?set BLEEP_SMTP_HOSTNAME in .env}
+      SMTP_PORT: "587"
+      SMTP_FROM: ${SMTP_FROM:?set SMTP_FROM in .env}
+    extra_hosts:
+      - "${BLEEP_SMTP_HOSTNAME:?set BLEEP_SMTP_HOSTNAME in .env}=172.28.10.1"
+    networks:
+      inside:
+        ipv4_address: 172.28.10.40
+
+networks:
+  inside:
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+          gateway: 172.28.10.1

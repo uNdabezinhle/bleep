@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { b64e } from "./bytes";
 import { identityFromSeed } from "./keys";
-import { openVaultBackup, sealVaultBackup } from "./vaultBackup";
+import { createRecoveryKeyBackup, makeVaultRecoveryKey, openRecoveryKeyBackup, openVaultBackup, sealVaultBackup } from "./vaultBackup";
 
 it("restores the same identity and binds the encrypted backup to its mailbox and passkey", () => {
   const seed = new Uint8Array(16).fill(4);
@@ -19,4 +19,17 @@ it("restores the same identity and binds the encrypted backup to its mailbox and
   expect(() => openVaultBackup(backup, secret, "different")).toThrow();
   expect(() => openVaultBackup(backup, new Uint8Array(32), mailbox)).toThrow();
   expect(() => openVaultBackup({ ...backup, credential_id: "other" }, secret, mailbox)).toThrow();
+});
+it("requires the independently generated recovery key and rejects tampered ciphertext", () => {
+  const seed = new Uint8Array(16).fill(42);
+  const mailbox = identityFromSeed("Recovery", seed).mailboxId;
+  const key = makeVaultRecoveryKey();
+  const row = createRecoveryKeyBackup(mailbox, key, {
+    seed: b64e(seed), name: "Recovery", prekeys: { spk: { id: 1, sk: "", pk: "" }, opks: [] },
+  });
+  expect(openRecoveryKeyBackup(row, mailbox, key).seed).toEqual(seed);
+  expect(() => openRecoveryKeyBackup(row, mailbox, makeVaultRecoveryKey())).toThrow();
+  expect(() => openRecoveryKeyBackup(row, "another-mailbox", key)).toThrow();
+  const changed = (row.ciphertext[0] === "A" ? "B" : "A") + row.ciphertext.slice(1);
+  expect(() => openRecoveryKeyBackup({ ...row, ciphertext: changed }, mailbox, key)).toThrow();
 });

@@ -1,0 +1,10 @@
+# Optional Mailjet settings for existing deployments.
+services:
+  relay:
+    environment:
+      BLEEP_PUBLIC_ORIGIN: ${BLEEP_PUBLIC_ORIGIN:-https://${BLEEP_DOMAIN:?set BLEEP_DOMAIN in .env}}
+      SMTP_HOST: ${SMTP_HOST:-in-v3.mailjet.com}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:?set the Mailjet API key in .env}
+      SMTP_PASS: ${SMTP_PASS:?set the Mailjet secret key in .env}
+      SMTP_FROM: ${SMTP_FROM:-no-reply@bleep.de5.net}

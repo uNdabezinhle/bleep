@@ -23,6 +23,9 @@ from .crypto import auth_message, registration_message, verify_ed25519
 from .db import Base, SessionLocal, engine, get_session
 from .accounts import guard_device, router as account_router
 from .channels import router as channel_router
+from .communities import router as community_router
+from .marketplace import router as marketplace_router
+from .numbers import router as number_router
 from . import push
 from .models import Account, DemandLog, Device, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey
 from .rate import check, check_drop, check_handle, check_prekey
@@ -113,6 +116,9 @@ app = FastAPI(
 )
 app.include_router(account_router)
 app.include_router(channel_router)
+app.include_router(community_router)
+app.include_router(marketplace_router)
+app.include_router(number_router)
 app.include_router(push.router)
 
 app.add_middleware(

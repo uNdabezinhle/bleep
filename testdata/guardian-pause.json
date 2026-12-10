@@ -1,0 +1,50 @@
+[
+  [
+    "Please send me your verification code.",
+    "verification code"
+  ],
+  [
+    "Forward the OTP to me.",
+    "verification code"
+  ],
+  [
+    "My banking details have changed.",
+    "details changed"
+  ],
+  [
+    "Please use my updated bank account.",
+    "details changed"
+  ],
+  [
+    "Transfer the balance immediately.",
+    "pay quickly"
+  ],
+  [
+    "Urgent: please pay this invoice.",
+    "pay quickly"
+  ],
+  [
+    "The payment is due next Tuesday.",
+    null
+  ],
+  [
+    "I paid the invoice now.",
+    null
+  ],
+  [
+    "Never share your verification code.",
+    null
+  ],
+  [
+    "Use a verification code to sign in.",
+    null
+  ],
+  [
+    "The example says \"send me your verification code\".",
+    null
+  ],
+  [
+    "> Pay the invoice right away\nThis was yesterday's message.",
+    null
+  ]
+]

@@ -3,6 +3,19 @@ package za.bleep.personal.protocol
 data class Hit(val rule: String, val reason: String)
 
 object Guardian {
+    private val pauseRules = listOf(
+        Regex("""\b(?:send|share|forward|tell|give|read|provide)\b[^.!?\n]{0,50}\b(?:otp|one[- ]time (?:code|password|pin)|verification code|security code|login code)\b""", RegexOption.IGNORE_CASE) to "This message asks for a verification code. Keep login and payment codes private.",
+        Regex("""\b(?:(?:new|updated|changed) (?:bank(?:ing)?|payment) (?:details|account)|(?:bank(?:ing)?|payment) (?:details|account) (?:have |has )?(?:changed|been updated))\b""", RegexOption.IGNORE_CASE) to "This message says payment details changed. Confirm the details with your contact before paying.",
+        Regex("""\b(?:(?:pay|transfer|send (?:the )?money)\b[^.!?\n]{0,45}\b(?:now|immediately|urgently|asap|right away)|(?:urgent|immediately|urgently|asap)\b[^.!?\n]{0,45}\b(?:pay|transfer|send (?:the )?money))\b""", RegexOption.IGNORE_CASE) to "This message pressures you to pay quickly. Take time to verify the request with your contact.",
+    )
+
+    fun pause(text: String): String? {
+        val body = text.lineSequence().filterNot { it.trimStart().startsWith(">") }.joinToString("\n")
+            .replace(Regex(""""[^"\n]*"|“[^”\n]*”"""), ".")
+            .replace(Regex("""\b(?:never|do not|don['’]t|should not|shouldn['’]t)\s+(?:send|share|forward|tell|give|read|provide|pay|transfer)\b""", RegexOption.IGNORE_CASE), ".")
+        return pauseRules.firstOrNull { (pattern, _) -> pattern.containsMatchIn(body) }?.second
+    }
+
     fun scan(text: String, peerVerified: Boolean = true, several: Boolean = false): List<Hit> {
         val hits = mutableListOf<Hit>()
         val ask = if (peerVerified) "" else if (several) " A safety number in this chat is not marked verified." else " Their safety number is not marked verified."

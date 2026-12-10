@@ -21,6 +21,7 @@ data class Peer(
     var avatarId: String? = null,
     var avatarB64: String? = null,
     var mlkemPk: ByteArray? = null,
+    val dialedNumber: String? = null,
 )
 
 data class GroupMember(val mailboxId: String, val edPk: String, val role: String)
@@ -49,6 +50,8 @@ data class StatusItem(
     val name: String? = null,
     val attachmentId: String? = null,
     val bytesB64: String? = null,
+    val revision: Long = 0,
+    val deleted: Boolean = false,
 )
 
 data class ChatMsg(
@@ -92,6 +95,18 @@ class Session(private val relay: Relay) {
 
     fun boxUrl(): String = relay.base
 
+    fun community(path: String = "", method: String = "GET", body: JSONObject? = null): JSONObject =
+        relay.req(method, "/v1/communities$path", body, token)
+
+    fun marketplace(path: String = "", method: String = "GET", body: JSONObject? = null): JSONObject =
+        relay.req(method, "/v1/marketplace/listings$path", body, token)
+
+    fun communityAttachment(path: String): Pair<String, ByteArray> =
+        relay.communityAttachment(token, "/v1/communities$path/media")
+
+    fun uploadCommunityAttachment(path: String, mime: String, bytes: ByteArray) =
+        relay.uploadCommunityAttachment(token, "/v1/communities$path/media", mime, bytes)
+
     fun turnLogin(): Pair<String, String> {
         if (!ready) return CallIce.USER to CallIce.PASS
         return try {
@@ -127,6 +142,10 @@ class Session(private val relay: Relay) {
     val chamberPins = mutableMapOf<String, String>()
     private val extraGen = mutableMapOf<String, Int>()
     val statuses = mutableListOf<StatusItem>()
+    val planSources = linkedMapOf<String, String>()
+    val meetings = linkedMapOf<String, JSONObject>()
+    val followedChannels = linkedMapOf<String, String>()
+    private val meetingReminders = linkedMapOf<String, Long>()
     var avatarId: String? = null
     var avatarB64: String? = null
     val requests = mutableListOf<ChatMsg>()
@@ -226,6 +245,38 @@ class Session(private val relay: Relay) {
         val identity = Crypto.identityFromSeed(backup.optString("displayName", "me"), seed)
         enrollLinkedSeed(link, seed, identity, null, linkPrekeys(backup))
         runCatching { cancelLink(link) }
+    }
+
+    fun hasRecoveryKeyBackup(link: PendingLink): Boolean =
+        relay.req("GET", "/v1/accounts/vault-backup", token = link.token).optJSONObject("backup")
+            ?.optString("credential_id") == "recovery-key-v1"
+
+    fun finishLinkFromRecoveryKey(link: PendingLink, value: String) {
+        val clean = value.trim()
+        require(Regex("[A-Za-z0-9_-]{43}").matches(clean)) { "Enter the complete Bleep recovery key." }
+        val secret = Bytes.b64d(clean)
+        require(secret.size == 32 && Bytes.b64e(secret) == clean) { "Invalid Bleep recovery key." }
+        val row = relay.req("GET", "/v1/accounts/vault-backup", token = link.token).optJSONObject("backup")
+        val contents = try {
+            check(row != null && row.getString("credential_id") == "recovery-key-v1" &&
+                row.getString("mailbox_id") == link.code.mailbox)
+            val salt = row.getString("salt")
+            val context = "BLEEP-VAULT-BACKUP-v1|${link.code.mailbox}|recovery-key-v1|$salt"
+            val key = Crypto.kdf(secret, Bytes.b64d(salt), "bleep-vault-backup-v1")
+            try {
+                JSONObject(Bytes.fromUtf8(Crypto.aeadDecrypt(key, Bytes.b64d(row.getString("nonce")),
+                    Bytes.b64d(row.getString("ciphertext")), Bytes.utf8(context))))
+            } finally { key.fill(0) }
+        } catch (_: Exception) {
+            error("This recovery key could not open the vault.")
+        } finally { secret.fill(0) }
+        val seed = Bytes.b64d(contents.getString("seed"))
+        try {
+            require(seed.size == 16) { "Invalid vault backup." }
+            val identity = Crypto.identityFromSeed(contents.getString("name"), seed)
+            enrollLinkedSeed(link, seed, identity, null, contents.getJSONObject("prekeys"))
+            runCatching { cancelLink(link) }
+        } finally { seed.fill(0) }
     }
 
     private fun enrollLinkedSeed(link: PendingLink, seed: ByteArray, identity: Identity, linkId: String?, prekeys: JSONObject?) {
@@ -386,6 +437,10 @@ class Session(private val relay: Relay) {
         .put("groups", groupsJson())
         .put("chambers", chambersJson())
         .put("statuses", org.json.JSONArray().also { arr -> statuses.forEach { arr.put(statusJson(it)) } })
+        .put("planSources", JSONObject().apply { planSources.forEach { (meeting, source) -> put(meeting, source) } })
+        .put("meetings", meetingsJson())
+        .put("followedChannels", JSONObject().apply { followedChannels.forEach { (id, name) -> put(id, name) } })
+        .put("meetingReminders", JSONObject().apply { meetingReminders.forEach { (id, revision) -> put(id, revision) } })
         .put("chamberThreads", org.json.JSONObject().also { obj ->
             chamberThreads.forEach { (k, list) ->
                 obj.put(k, org.json.JSONArray().also { arr -> list.forEach { arr.put(msgJson(it)) } })
@@ -429,6 +484,14 @@ class Session(private val relay: Relay) {
         webPocket = if (snap.isNull("webPocket")) null else snap.optJSONObject("webPocket")
         sharedSessions = if (snap.isNull("sharedSessions")) null else snap.optJSONObject("sharedSessions")
         loadLists(snap)
+        followedChannels.clear()
+        snap.optJSONObject("followedChannels")?.let { rows ->
+            rows.keys().forEach { key -> followedChannels[key] = rows.optString(key) }
+        }
+        meetingReminders.clear()
+        snap.optJSONObject("meetingReminders")?.let { rows ->
+            rows.keys().forEach { key -> meetingReminders[key] = rows.optLong(key, -1) }
+        }
         val ch = relay.challenge()
         val sig = Crypto.sign(id.edSk, Crypto.authMessage(id.mailboxId, ch.getString("nonce")))
         val body = JSONObject()
@@ -450,6 +513,12 @@ class Session(private val relay: Relay) {
     }
 
     private fun loadLists(snap: JSONObject) {
+        planSources.clear()
+        snap.optJSONObject("planSources")?.let { sources ->
+            sources.keys().forEach { meeting -> sources.optString(meeting).takeIf { it.isNotEmpty() }?.let { planSources[meeting] = it } }
+        }
+        meetings.clear()
+        importMeetings(snap.optJSONObject("meetings"))
         peers.clear(); threads.clear(); groupThreads.clear(); groups.clear(); chambers.clear(); chamberThreads.clear(); statuses.clear(); later.clear()
         chamberPins.clear()
         ratchets.clear(); requests.clear(); outbox.clear(); blocked.clear()
@@ -700,7 +769,7 @@ class Session(private val relay: Relay) {
     }
 
     fun addByShort(raw: String): Peer {
-        val short = Crypto.shortIdFromInput(raw) ?: error("Paste a Bleep ID such as k7m2-pq9x, or a published handle.")
+        val short = Crypto.shortIdFromInput(raw) ?: error("Paste a Bleep ID such as K7M2-PQ9X, or a published handle.")
         val row = relay.resolveShort(token, short)
         val mid = row.getString("mailbox_id")
         if (mid == id.mailboxId) error("That is this account.")
@@ -710,9 +779,32 @@ class Session(private val relay: Relay) {
         return addChecked(row, label)
     }
 
+    fun bleepNumber(): JSONObject = relay.bleepNumber(token)
+
+    fun setBleepNumber(enabled: Boolean): JSONObject = relay.setBleepNumber(token, enabled)
+
+    fun resolveBleepNumber(number: String): Peer {
+        require(Regex("[0-9]{12}").matches(number))
+        val row = relay.resolveBleepNumber(token, number)
+        val checked = Crypto.verifyRelayIdentity(row)
+        val mid = row.getString("mailbox_id")
+        if (mid == id.mailboxId) error("That is your Bleep number.")
+        if (blocked.contains(mid)) error("That person is blocked.")
+        val handle = row.optString("handle").takeUnless { it.isBlank() || it == "null" }
+        val shortId = row.optString("short_id").takeIf { it.length == 8 }
+        val label = handle?.let { "@$it" } ?: shortId?.let(Crypto::formatShortId) ?: "Bleep user"
+        val known = peers[mid]
+        if (known != null && (!known.edPk.contentEquals(checked.ed) || !known.xPk.contentEquals(checked.x))) {
+            error("Safety number changed. Verify it before you call.")
+        }
+        return known?.copy(dialedNumber = number) ?: Peer(mid, checked.ed, checked.x, label, mlkemPk = checked.mlkem, dialedNumber = number)
+    }
+
+    fun isBlocked(peer: Peer): Boolean = peer.blocked || blocked.contains(peer.mailboxId)
+
     fun addByHandle(raw: String): Peer {
         val named = raw.trim().removePrefix("@").lowercase()
-        if (!Regex("^[a-z][a-z0-9_]{2,23}$").matches(named)) error("Paste a Bleep ID such as k7m2-pq9x, or a published handle.")
+        if (!Regex("^[a-z][a-z0-9_]{2,23}$").matches(named)) error("Paste a Bleep ID such as K7M2-PQ9X, or a published handle.")
         val row = try {
             relay.resolveHandle(token, named)
         } catch (e: Exception) {
@@ -955,6 +1047,7 @@ class Session(private val relay: Relay) {
         if (!sdp.isNullOrBlank()) payload.put("sdp", sdp)
         if (!candidate.isNullOrBlank()) payload.put("candidate", candidate)
         if (media == "audio" || media == "video") payload.put("media", media)
+        if (phase == "offer" && peer.dialedNumber != null) payload.put("bleepNumber", peer.dialedNumber)
         sendPayload(peer, payload, intro = false)
     }
 
@@ -996,7 +1089,7 @@ class Session(private val relay: Relay) {
 
     fun createChannel(name: String): String = relay.createChannel(token, name).getString("id")
 
-    fun channelNames(): org.json.JSONArray = relay.channels(token).optJSONArray("items") ?: org.json.JSONArray()
+    fun channelNames(query: String = ""): org.json.JSONArray = relay.channels(token, query).optJSONArray("items") ?: org.json.JSONArray()
 
     fun channelPosts(id: String): org.json.JSONArray = relay.channelPosts(token, id).optJSONArray("posts") ?: org.json.JSONArray()
 
@@ -1102,27 +1195,59 @@ class Session(private val relay: Relay) {
             noteMail("ctrl", "screen-capture")
             return true
         }
-        if (kind == "ctrl" && pt.optString("op") == "status") {
-            val data = pt.optJSONObject("data") ?: JSONObject()
-            val peer = peers.getOrPut(mid) {
-                Peer(mid, fromEd, fromX, mid.take(6), accepted = false)
+        if (kind == "ctrl" && pt.optString("op") in setOf("bleep-meeting", "bleep-check-in")) {
+            val sender = peers[mid]
+            val meeting = pt.optJSONObject("data")
+            if (sender != null && sender.accepted && !isBlocked(sender) && meeting != null &&
+                meeting.optString("host") == mid && meeting.optString("guest") == id.mailboxId &&
+                meeting.optBoolean("checkIn") == (pt.optString("op") == "bleep-check-in")) {
+                meeting.remove("response")
+                keepMeeting(meeting)
             }
+            return true
+        }
+        if (kind == "ctrl" && pt.optString("op") == "bleep-meeting-rsvp") {
+            val sender = peers[mid]
+            val data = pt.optJSONObject("data") ?: return true
+            val meeting = meetings[data.optString("id")] ?: return true
+            val response = data.optJSONObject("response") ?: return true
+            if (sender?.accepted == true && !isBlocked(sender) && meeting.optString("host") == id.mailboxId &&
+                meeting.optString("guest") == mid && response.optLong("at") <= System.currentTimeMillis() + 300_000) {
+                keepMeeting(applyMeetingResponse(meeting, data.optLong("revision", -1), response))
+            }
+            return true
+        }
+        if (kind == "ctrl" && pt.optString("op") in setOf("status", "status-revision")) {
+            val data = pt.optJSONObject("data") ?: JSONObject()
+            val peer = peers[mid]?.takeIf { it.accepted && !it.blocked && mid !in blocked } ?: return true
             if (kemPub != null) noteMlkem(peer, kemPub)
-            val raw = data.optString("bytesB64").ifBlank { null }
+            val update = pt.optString("op") == "status-revision"
+            val statusId = (if (update) data.optString("statusId") else pt.optString("id"))
+            val revision = if (update) data.optLong("revision", -1) else 0
+            if (statusId.isBlank() || statusId.length > 80 || revision !in (if (update) 1L else 0L)..9_007_199_254_740_991L) return true
+            val deleted = data.optBoolean("deleted")
+            val previous = statuses.find { it.id == statusId && it.fromMailbox == mid }
+            if (previous?.deleted == true || (!deleted && previous != null && previous.revision >= revision)) return true
+            val now = System.currentTimeMillis()
+            val until = minOf(previous?.until ?: Long.MAX_VALUE, data.optLong("until", now + 86_400_000L), now + 86_400_000L)
+            if (until <= now) return true
+            val raw = data.optString("bytesB64").takeIf { !deleted && it.isNotBlank() && it != "null" }
             val item = StatusItem(
-                pt.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                statusId,
                 mid,
                 peer.displayName,
-                data.optString("text").ifBlank { null },
-                System.currentTimeMillis(),
-                if (data.has("until")) data.optLong("until") else System.currentTimeMillis() + 86_400_000L,
+                data.optString("text").takeIf { !deleted && it.isNotBlank() && it != "null" },
+                previous?.at ?: now,
+                until,
                 data.optString("mime").ifBlank { null },
                 data.optString("name").ifBlank { null },
                 if (raw == null) null else java.util.UUID.randomUUID().toString(),
                 raw,
+                revision,
+                deleted,
             )
-            if (statuses.none { it.id == item.id }) statuses.add(0, item)
-            noteMail("ctrl", "status")
+            mergeStatus(item)
+            if (!update) noteMail("ctrl", "status")
             return true
         }
         if (kind == "ctrl" && pt.optString("op") == "profile") {
@@ -1165,11 +1290,19 @@ class Session(private val relay: Relay) {
         }
         if (kind == "call") {
             val who = peers[mid]
-            if (who != null && who.accepted && !who.blocked) {
-                callBatch?.add(who to JSONObject(pt.toString()))
+            val phase = pt.optString("phase")
+            val dialed = pt.optString("bleepNumber")
+            val allowed = when {
+                phase != "offer" -> true // PhoneCall binds these signals to its active peer.
+                dialed.isEmpty() -> who?.accepted == true
+                !Regex("[0-9]{12}").matches(dialed) || pt.optString("media") != "audio" -> false
+                else -> runCatching { bleepNumber().let { it.optBoolean("enabled") && it.optString("number") == dialed } }.getOrDefault(false)
+            }
+            if (allowed) {
+                val caller = who ?: Peer(mid, fromEd, fromX, "Bleep user", mlkemPk = kemPub)
+                if (!isBlocked(caller) && !caller.safetyChanged) callBatch?.add(caller to JSONObject(pt.toString()))
             }
             if (pt.optString("phase") == "offer") lastIngest++
-            if (pt.optString("phase") == "hangup" || pt.optString("phase") == "missed") ringOffer = false
             return true
         }
         if (kind == "poll" || kind == "vote" || kind == "poll-close") {
@@ -1435,9 +1568,12 @@ class Session(private val relay: Relay) {
             uploadFiles(seedB64)
             pushChambers()
             val remote = relay.history(token)
+            val remoteGeneration = remote.optInt("generation", 0)
+            val localChanged = historyView().toString() != lastHistoryJson
+            if (remoteGeneration > historyGeneration) pullHistory()
             val text = historyView().toString()
-            if (!force && text == lastHistoryJson) return
-            val gen = maxOf(historyGeneration, remote.optInt("generation", 0)) + 1
+            if (!force && !localChanged && text == lastHistoryJson) return
+            val gen = historyGeneration + 1
             val nonce = Bytes.random(12)
             val ct = Crypto.aeadEncrypt(Crypto.historyKey(Bytes.b64d(seedB64)), nonce, text.toByteArray(Charsets.UTF_8))
             relay.putHistory(token, JSONObject(AccountRequests.history(gen, Bytes.b64e(nonce), Bytes.b64e(ct))))
@@ -1548,6 +1684,7 @@ class Session(private val relay: Relay) {
         }
         val view = JSONObject()
             .put("kind", "shared-v1")
+            .put("meetings", meetingsJson(shared = true))
             .put("displayName", id.displayName)
             .put("peers", peersJ)
             .put("threads", threadsJ)
@@ -1639,6 +1776,7 @@ class Session(private val relay: Relay) {
             return
         }
         if (view.has("displayName")) id = id.copy(displayName = view.getString("displayName"))
+        importMeetings(view.optJSONObject("meetings"))
         rememberShared(view)
         view.optJSONObject("web")?.let { web ->
             importGroups(web.optJSONObject("groups"), replace = false)
@@ -1762,6 +1900,8 @@ class Session(private val relay: Relay) {
         .put("name", st.name ?: JSONObject.NULL)
         .put("attachmentId", st.attachmentId ?: JSONObject.NULL)
         .put("bytesB64", st.bytesB64 ?: JSONObject.NULL)
+        .put("revision", st.revision)
+        .put("deleted", st.deleted)
 
     private fun statusFrom(o: JSONObject) = StatusItem(
         o.optString("id"),
@@ -1774,6 +1914,8 @@ class Session(private val relay: Relay) {
         o.optString("name").ifBlank { null },
         o.optString("attachmentId").ifBlank { null },
         if (o.isNull("bytesB64")) null else o.optString("bytesB64").ifBlank { null },
+        o.optLong("revision"),
+        o.optBoolean("deleted"),
     )
 
     private fun importGroups(obj: JSONObject?, replace: Boolean) {
@@ -1798,8 +1940,7 @@ class Session(private val relay: Relay) {
         if (arr == null) return
         for (i in 0 until arr.length()) {
             val st = statusFrom(arr.getJSONObject(i))
-            if (st.id.isBlank() || statuses.any { it.id == st.id }) continue
-            statuses.add(0, st)
+            mergeStatus(st)
         }
     }
 
@@ -2063,37 +2204,190 @@ class Session(private val relay: Relay) {
         )
     }
 
-    fun publishStatus(text: String, bytes: ByteArray? = null, mime: String? = null, name: String? = null) {
+    private fun mergeStatus(item: StatusItem) {
+        if (item.id.isBlank() || item.until <= System.currentTimeMillis()) return
+        val index = statuses.indexOfFirst { it.id == item.id && it.fromMailbox == item.fromMailbox }
+        if (index < 0) statuses.add(0, item)
+        else if (!statuses[index].deleted && (item.deleted || item.revision > statuses[index].revision)) statuses[index] = item
+    }
+
+    private fun importMeetings(source: JSONObject?) {
+        source ?: return
+        source.keys().forEach { key ->
+            val entry = source.optJSONObject(key) ?: return@forEach
+            val meeting = JSONObject(entry.toString())
+            val tentative = meeting.optLong("tentativeAt", -1)
+            meeting.remove("tentativeAt")
+            if (!meeting.has("response") && tentative in 1..9_007_199_254_740_991L) {
+                meeting.put("response", JSONObject().put("choice", "tentative").put("at", tentative))
+            }
+            keepMeeting(meeting)
+        }
+    }
+
+    private fun meetingsJson(shared: Boolean = false) = JSONObject().apply {
+        meetings.forEach { (id, meeting) ->
+            val response = meeting.optJSONObject("response")
+            val wire = if (shared && response?.optString("choice") == "tentative") {
+                JSONObject(meeting.toString()).put("tentativeAt", response.getLong("at")).also { it.remove("response") }
+            } else meeting
+            put(id, wire)
+        }
+    }
+
+    private fun keepMeeting(meeting: JSONObject) {
+        if (!validMeeting(meeting) || id.mailboxId !in listOf(meeting.optString("host"), meeting.optString("guest"))) return
+        val meetingId = meeting.getString("id")
+        val current = meetings[meetingId]
+        if (current != null) {
+            if (current.optBoolean("cancelled") || current.optString("host") != meeting.optString("host") ||
+                current.optString("guest") != meeting.optString("guest") ||
+                current.optBoolean("checkIn") != meeting.optBoolean("checkIn") ||
+                (current.has("arrivedAt") && current.optLong("arrivedAt") != meeting.optLong("arrivedAt"))) return
+            if (current.optBoolean("checkIn") && current.optJSONObject("response")?.optString("choice") == "declined" &&
+                meeting.has("arrivedAt")) return
+            val revision = meeting.optLong("revision")
+            if (!meeting.optBoolean("cancelled") && current.optLong("revision") >= revision) {
+                meeting.optJSONObject("response")?.let { meetings[meetingId] = applyMeetingResponse(current, revision, it) }
+                return
+            }
+        }
+        meetings[meetingId] = JSONObject(meeting.toString())
+    }
+
+    fun scheduleMeeting(draft: JSONObject, meetingId: String? = null, cancel: Boolean = false, sourceMessageId: String? = null) {
+        val previous = meetingId?.let { meetings[it] ?: error("Meeting unavailable.") }
+        val guest = draft.optString("guest")
+        require(previous == null || (previous.optString("host") == id.mailboxId && previous.optString("guest") == guest &&
+            !previous.optBoolean("cancelled"))) { "This meeting cannot be changed." }
+        if (previous != null) require(previous.optBoolean("checkIn") == draft.optBoolean("checkIn") &&
+            (!previous.optBoolean("checkIn") || previous.optLong("start") == draft.optLong("start"))) {
+            "This check-in deadline cannot be changed."
+        }
+        if (draft.has("arrivedAt")) require(previous?.optBoolean("checkIn") == true && !previous.has("arrivedAt") &&
+            previous.optJSONObject("response")?.optString("choice") != "declined" && !cancel) {
+            "This check-in has already ended."
+        }
+        val peer = peers[guest]?.takeIf { it.accepted && !isBlocked(it) } ?: error("Choose an accepted Bleep contact.")
+        val meeting = JSONObject(draft.toString()).put("id", meetingId ?: java.util.UUID.randomUUID().toString())
+            .put("host", id.mailboxId).put("revision", (previous?.optLong("revision") ?: -1L) + 1).put("cancelled", cancel)
+        meeting.remove("response")
+        meeting.remove("tentativeAt")
+        require(validMeeting(meeting) && (cancel || meeting.has("arrivedAt") || meeting.optLong("start") > System.currentTimeMillis())) {
+            "Choose a future start and a valid end."
+        }
+        val payload = JSONObject().put("kind", "ctrl").put("id", java.util.UUID.randomUUID().toString())
+            .put("op", if (meeting.optBoolean("checkIn")) "bleep-check-in" else "bleep-meeting").put("data", meeting)
+        sendPayload(peer, payload, intro = false)
+        keepMeeting(meeting)
+        if (meetingId == null && sourceMessageId != null) planSources[meeting.getString("id")] = sourceMessageId
+    }
+
+    fun confirmCheckIn(meetingId: String) {
+        val meeting = meetings[meetingId] ?: error("Check-in unavailable.")
+        require(meeting.optBoolean("checkIn") && !meeting.optBoolean("cancelled") && !meeting.has("arrivedAt")) {
+            "This check-in has already ended."
+        }
+        scheduleMeeting(JSONObject(meeting.toString()).put("arrivedAt", System.currentTimeMillis()), meetingId)
+    }
+
+    fun respondToMeeting(meetingId: String, choice: String) {
+        require(choice in setOf("accepted", "tentative", "declined"))
+        val meeting = meetings[meetingId] ?: error("Invitation unavailable.")
+        val now = System.currentTimeMillis()
+        check(meeting.optString("guest") == id.mailboxId && !meeting.optBoolean("cancelled") &&
+            (meeting.optBoolean("checkIn") || meeting.optLong("end") > now)) { "This invitation is no longer available." }
+        require(!meeting.optBoolean("checkIn") || (choice != "tentative" && (!meeting.has("arrivedAt") || choice != "declined") &&
+            meeting.optJSONObject("response")?.optString("choice") != "declined")) { "This check-in response cannot be changed." }
+        val host = peers[meeting.optString("host")]?.takeIf { it.accepted && !isBlocked(it) } ?: error("The host is unavailable.")
+        val version = meeting.optLong("revision")
+        val response = JSONObject().put("choice", choice)
+            .put("at", maxOf(now, (meeting.optJSONObject("response")?.optLong("at") ?: 0L) + 1))
+        val data = JSONObject().put("id", meetingId).put("revision", version).put("response", response)
+        val payload = JSONObject().put("kind", "ctrl").put("id", java.util.UUID.randomUUID().toString())
+            .put("op", "bleep-meeting-rsvp").put("data", data)
+        sendPayload(host, payload, intro = false)
+        val latest = meetings[meetingId] ?: return
+        keepMeeting(applyMeetingResponse(latest, version, response))
+    }
+
+    fun nextMeetingReminder(now: Long = System.currentTimeMillis(), active: JSONObject? = null): JSONObject? {
+        fun eligible(item: JSONObject): Boolean {
+            return !item.optBoolean("cancelled") && item.optJSONObject("response")?.optString("choice") != "declined" &&
+                meetingReminders[item.optString("id")] != item.optLong("revision")
+        }
+        fun missedCheckIn(item: JSONObject): Boolean =
+            item.optBoolean("checkIn") && item.optString("guest") == id.mailboxId &&
+                !item.has("arrivedAt") && now >= item.optLong("start")
+        val current = active?.let { meetings[it.optString("id")] }
+        if (current != null && current.optLong("revision") == active.optLong("revision") && eligible(current) &&
+            (if (current.optBoolean("checkIn")) missedCheckIn(current) else current.optLong("end") > now)) return current
+        return meetings.values.filter { item ->
+            val starts = item.optLong("start")
+            eligible(item) && (if (item.optBoolean("checkIn")) missedCheckIn(item) else starts >= now && starts - now <= 15 * 60_000)
+        }.minWithOrNull(compareBy<JSONObject> { !it.optBoolean("checkIn") }.thenBy { it.optLong("start") }.thenBy { it.optString("id") })
+    }
+
+    fun acknowledgeMeetingReminder(meetingId: String, revision: Long) {
+        if (meetings[meetingId]?.optLong("revision") == revision) meetingReminders[meetingId] = revision
+    }
+
+    fun publishStatus(text: String, bytes: ByteArray? = null, mime: String? = null, name: String? = null, editId: String? = null) {
         val body = text.trim()
-        if (body.isEmpty() && (bytes == null || bytes.isEmpty())) return
-        if (bytes != null && bytes.size > 512 * 1024) error("Keep status files under 512 KB.")
-        val until = System.currentTimeMillis() + 86_400_000L
-        val itemId = java.util.UUID.randomUUID().toString()
-        val att = if (bytes == null || bytes.isEmpty()) null else java.util.UUID.randomUUID().toString()
-        statuses.add(
-            0,
+        val now = System.currentTimeMillis()
+        val previous = editId?.let { target -> statuses.find { it.id == target && it.fromMailbox == id.mailboxId && !it.deleted && it.until > now }
+            ?: error("This status is no longer available.") }
+        val content = bytes ?: previous?.bytesB64?.let(Bytes::b64d)
+        if (content == null && previous?.attachmentId != null) error("The original attachment is unavailable.")
+        if (body.isEmpty() && (content == null || content.isEmpty())) return
+        if (content != null && content.size > 512 * 1024) error("Keep status files under 512 KB.")
+        val until = previous?.until ?: now + 86_400_000L
+        val itemId = previous?.id ?: java.util.UUID.randomUUID().toString()
+        val mediaType = mime ?: previous?.mime
+        val filename = name ?: previous?.name
+        val att = if (content == null || content.isEmpty()) null else java.util.UUID.randomUUID().toString()
+        val revision = if (previous == null) 0 else previous.revision + 1
+        mergeStatus(
             StatusItem(
                 itemId,
                 id.mailboxId,
                 id.displayName,
                 body.ifBlank { null },
-                System.currentTimeMillis(),
+                previous?.at ?: now,
                 until,
-                mime,
-                name,
+                mediaType,
+                filename,
                 att,
-                bytes?.let { Bytes.b64e(it) },
+                content?.let { Bytes.b64e(it) },
+                revision,
             ),
         )
         val data = JSONObject().put("until", until)
         if (body.isNotEmpty()) data.put("text", body)
-        if (bytes != null && bytes.isNotEmpty()) {
-            data.put("mime", mime ?: "application/octet-stream").put("name", name ?: "file").put("bytesB64", Bytes.b64e(bytes))
+        if (content != null && content.isNotEmpty()) {
+            data.put("mime", mediaType ?: "application/octet-stream").put("name", filename ?: "file").put("bytesB64", Bytes.b64e(content))
         }
-        val payload = JSONObject().put("kind", "ctrl").put("id", itemId).put("op", "status").put("data", data)
+        if (previous != null) data.put("statusId", itemId).put("revision", revision)
+        val payload = JSONObject().put("kind", "ctrl").put("id", if (previous == null) itemId else java.util.UUID.randomUUID().toString())
+            .put("op", if (previous == null) "status" else "status-revision").put("data", data)
         peers.values.filter { it.accepted && !it.blocked && !blocked.contains(it.mailboxId) }.forEach { peer ->
-            sendPayload(peer, payload, intro = false, ttlSeconds = 86400)
+            sendPayload(peer, payload, intro = false, ttlSeconds = ((until - now) / 1000).toInt().coerceAtLeast(1))
         }
+    }
+
+    fun deleteStatus(statusId: String) {
+        val now = System.currentTimeMillis()
+        val previous = statuses.find { it.id == statusId && it.fromMailbox == id.mailboxId && !it.deleted && it.until > now } ?: return
+        val item = previous.copy(revision = previous.revision + 1, deleted = true, text = null, bytesB64 = null, attachmentId = null)
+        mergeStatus(item)
+        val data = JSONObject().put("statusId", item.id).put("revision", item.revision).put("deleted", true).put("until", item.until)
+        val payload = JSONObject().put("kind", "ctrl").put("id", java.util.UUID.randomUUID().toString())
+            .put("op", "status-revision").put("data", data)
+        var missed = false
+        peers.values.filter { it.accepted && !it.blocked && it.mailboxId !in blocked }.forEach { peer ->
+            if (runCatching { sendPayload(peer, payload, intro = false, ttlSeconds = ((item.until - now) / 1000).toInt().coerceAtLeast(1)) }.isFailure) missed = true
+        }
+        if (missed) error("Removed locally. Some contacts may still see it until it expires.")
     }
 
     fun createGroup(name: String, memberIds: List<String>): String {

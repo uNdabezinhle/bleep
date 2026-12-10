@@ -68,8 +68,6 @@ class PhoneCall(private val app: Context, private val session: Session) {
 
     fun onSignal(who: Peer, payload: JSONObject) {
         val copy = JSONObject(payload.toString())
-        if (copy.optString("phase") == "offer" && phase == "idle") session.ringOffer = true
-        if (copy.optString("phase") == "hangup" || copy.optString("phase") == "missed") session.ringOffer = false
         main.post { handle(who, copy) }
     }
 
@@ -160,6 +158,8 @@ class PhoneCall(private val app: Context, private val session: Session) {
     fun egl(): EglBase? = sharedEgl
 
     private fun handle(who: Peer, pt: JSONObject) {
+        if (session.isBlocked(who)) return
+        if (pt.optString("phase") != "offer" && peer?.mailboxId != who.mailboxId) return
         when (pt.optString("phase")) {
             "offer" -> {
                 if (phase != "idle") return
@@ -170,6 +170,7 @@ class PhoneCall(private val app: Context, private val session: Session) {
                 media = if (pt.optString("media") == "video") "video" else "audio"
                 error = ""
                 phase = "ringing-in"
+                session.ringOffer = true
             }
             "answer" -> {
                 val conn = pc
@@ -207,6 +208,10 @@ class PhoneCall(private val app: Context, private val session: Session) {
     }
 
     private fun refused(who: Peer): Boolean {
+        if (session.isBlocked(who)) {
+            error = "Calling this contact is unavailable."
+            return true
+        }
         if (who.safetyChanged) {
             error = "Safety number changed. This is a new key. Verify it before you send."
             return true

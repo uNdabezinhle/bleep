@@ -9,8 +9,8 @@ import hashlib
 import re
 import secrets
 import smtplib
+import ssl
 from datetime import timedelta, timezone
-from email.message import EmailMessage
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -18,7 +18,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
+from .account_email import CONFIRM_ADDRESS, RESET_PASSWORD, AccountEmail, build_account_email
 from .auth import Principal, consume_challenge, mint_account_token, mint_token, parse_account_token, require_mailbox
 from .b64 import b64d, b64e
 from .config import settings
@@ -64,6 +66,7 @@ class VaultBackupIn(BaseModel):
     salt: str = Field(min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$")
     nonce: str = Field(min_length=16, max_length=16, pattern=r"^[A-Za-z0-9_-]+$")
     ciphertext: str = Field(min_length=43, max_length=8192, pattern=r"^[A-Za-z0-9_-]+$")
+    expected_nonce: str | None = Field(default=None, min_length=16, max_length=16, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class DeviceLinkIn(BaseModel):
@@ -156,17 +159,10 @@ def smtp_configured() -> bool:
     return bool(settings.smtp_host and settings.smtp_from)
 
 
-def _send_link(email: str, subject: str, link: str) -> None:
-    msg = EmailMessage()
-    msg["From"] = settings.smtp_from
-    msg["To"] = email
-    msg["Subject"] = subject
-    msg.set_content(
-        f"{link}\n\n"
-        "This link expires in 30 minutes.\n"
-    )
+def _send_link(email: str, template: AccountEmail, link: str) -> None:
+    msg = build_account_email(settings.smtp_from, email, template, link)
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
-        smtp.starttls()
+        smtp.starttls(context=ssl.create_default_context())
         if settings.smtp_user:
             smtp.login(settings.smtp_user, settings.smtp_pass)
         smtp.send_message(msg)
@@ -174,7 +170,7 @@ def _send_link(email: str, subject: str, link: str) -> None:
 
 def _send_reset(email: str, token: str) -> None:
     link = f"{settings.bleep_public_origin.rstrip('/')}/register?reset={token}"
-    _send_link(email, "Bleep password reset", link)
+    _send_link(email, RESET_PASSWORD, link)
 
 
 @router.post("/v1/accounts", status_code=201)
@@ -217,7 +213,7 @@ async def create_account(
     if mail == "sent":
         link = f"{settings.bleep_public_origin.rstrip('/')}/register?confirm={token}"
         try:
-            _send_link(row.email, "Bleep address confirm", link)
+            _send_link(row.email, CONFIRM_ADDRESS, link)
         except Exception:
             pass
     return {
@@ -291,7 +287,14 @@ async def vault_backup_status(
 ):
     box = await guard_device(principal, session)
     row = await session.get(VaultBackup, box.account_id) if box.account_id else None
-    return {"ready": bool(row and row.mailbox_id == box.id)}
+    active = row if row and row.mailbox_id == box.id else None
+    if settings.bleep_recovery_key_enabled:
+        return {"ready": active is not None, "allows_recovery_key": True,
+                "method": "recovery-key" if active and active.credential_id == "recovery-key-v1" else None,
+                "version": active.nonce if active else None}
+    if active and active.credential_id == "recovery-key-v1":
+        return {"ready": True, "method": "recovery-key"}
+    return {"ready": active is not None}
 
 
 async def _lock_backup_owner(principal: Principal, session: AsyncSession) -> str:
@@ -314,10 +317,21 @@ async def put_vault_backup(
     session: AsyncSession = Depends(get_session),
     _region: str = Depends(require_region),
 ):
+    if body.credential_id == "recovery-key-v1" and not settings.bleep_recovery_key_enabled:
+        raise HTTPException(status_code=403, detail="Recovery key setup is unavailable")
     account_id = await _lock_backup_owner(principal, session)
-    if await session.get(VaultBackup, account_id):
-        raise HTTPException(status_code=409, detail="vault backup already exists")
-    session.add(VaultBackup(account_id=account_id, mailbox_id=principal.mailbox_id, **body.model_dump()))
+    row = await session.get(VaultBackup, account_id)
+    payload = body.model_dump(exclude={"expected_nonce"})
+    if row:
+        if (body.credential_id != "recovery-key-v1" or row.mailbox_id != principal.mailbox_id
+                or body.expected_nonce != row.nonce or body.nonce == row.nonce):
+            raise HTTPException(status_code=409, detail="The backup changed. Refresh before replacing it.")
+        for field, value in payload.items():
+            setattr(row, field, value)
+    elif body.expected_nonce is not None:
+        raise HTTPException(status_code=409, detail="The backup changed. Refresh before replacing it.")
+    else:
+        session.add(VaultBackup(account_id=account_id, mailbox_id=principal.mailbox_id, **payload))
     await session.commit()
 
 
@@ -668,15 +682,15 @@ async def put_history(
     if len(nonce) != 12 or len(blob) > settings.bleep_envelope_max_bytes:
         raise HTTPException(status_code=400, detail="bad history")
     row = await session.get(HistoryBlob, box.account_id)
-    if row and body.generation <= row.generation:
+    if body.generation != (row.generation if row else 0) + 1:
         raise HTTPException(status_code=409, detail="stale generation")
     now = utcnow()
     if row:
-        row.generation = body.generation
-        row.nonce = nonce
-        row.blob = blob
-        row.size_bytes = len(blob)
-        row.updated_at = now
+        changed = await session.execute(update(HistoryBlob).where(
+            HistoryBlob.account_id == box.account_id, HistoryBlob.generation == body.generation - 1,
+        ).values(generation=body.generation, nonce=nonce, blob=blob, size_bytes=len(blob), updated_at=now))
+        if not changed.rowcount:
+            raise HTTPException(status_code=409, detail="stale generation")
     else:
         session.add(
             HistoryBlob(
@@ -688,7 +702,11 @@ async def put_history(
                 updated_at=now,
             )
         )
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail="stale generation") from None
     return {"generation": body.generation}
 
 
