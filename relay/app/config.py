@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     smtp_pass: str = ""
     smtp_from: str = ""
     bleep_communities_enabled: bool = False
+    bleep_restore_otp_enabled: bool = False
     bleep_recovery_key_enabled: bool = False
     bleep_marketplace_enabled: bool = False
     bleep_vapid_public: str = ""

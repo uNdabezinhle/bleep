@@ -51,13 +51,17 @@ def mint_token(mailbox_id: str, device_id: str | None = None, ttl: int = 86400) 
 
 def mint_account_token(account_id: str, ttl: int = 3600) -> str:
     exp = int(time.time()) + ttl
-    body = f"acct|{account_id}|{exp}"
-    return f"a.{account_id}.{exp}.{_mac(body)}"
+    attempt = secrets.token_hex(16)
+    body = f"acct|{account_id}|{exp}|{attempt}"
+    return f"a.{account_id}.{exp}.{attempt}.{_mac(body)}"
 
 
 def parse_account_token(token: str) -> str:
     try:
-        kind, account_id, exp_s, mac = token.split(".", 3)
+        kind, account_id, exp_s, *parts = token.split(".")
+        if len(parts) not in (1, 2):
+            raise ValueError()
+        mac = parts[-1]
         exp = int(exp_s)
     except ValueError as exc:
         raise HTTPException(status_code=401, detail="bad token") from exc
@@ -65,7 +69,7 @@ def parse_account_token(token: str) -> str:
         raise HTTPException(status_code=401, detail="bad token")
     if exp < time.time():
         raise HTTPException(status_code=401, detail="token expired")
-    body = f"acct|{account_id}|{exp}"
+    body = "|".join(("acct", account_id, str(exp), *parts[:-1]))
     if not hmac.compare_digest(_mac(body), mac):
         raise HTTPException(status_code=401, detail="bad token")
     return account_id

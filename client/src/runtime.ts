@@ -203,7 +203,7 @@ export class Runtime {
 
   async authenticateSignIn(identifier: string, password: string) {
     const account = (await api.loginAccount(identifier, password)) as {
-      account_token: string; mailbox_id: string | null; email_confirmed: boolean; setup_pending?: boolean; email?: string;
+      account_token: string; mailbox_id: string | null; email_confirmed: boolean; setup_pending?: boolean; email?: string; restore_otp_required?: boolean;
     };
     if (!account.email_confirmed) throw new Error("Confirm your email before opening the vault.");
     if (!account.mailbox_id && !account.setup_pending) throw new Error("This account has no active mailbox.");

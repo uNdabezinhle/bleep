@@ -204,18 +204,36 @@ class Session(private val relay: Relay) {
 
     class PendingLink(val token: String, val email: String, val code: DeviceLinkCode, val secret: ByteArray, val identityKey: String)
 
+    class RestoreVerification(val token: String, val email: String, val mailbox: String) :
+        Exception("Verify your email to restore this mailbox.")
+
+    fun sendRestoreCode(attempt: RestoreVerification) {
+        relay.req("POST", "/v1/accounts/restore-code", token = attempt.token)
+    }
+
+    fun verifyRestoreCode(attempt: RestoreVerification, code: String): PendingLink {
+        val verified = relay.req("POST", "/v1/accounts/restore-code/verify", JSONObject().put("code", code), attempt.token)
+        return beginRestoreLink(verified.getString("account_token"), attempt.email, attempt.mailbox)
+    }
+
+    private fun beginRestoreLink(token: String, email: String, mailbox: String): PendingLink {
+        val pair = Crypto.freshX()
+        val key = Bytes.b64e(pair.pk)
+        val request = relay.createDeviceLink(token, key)
+        val code = DeviceLinkCode(request.getString("id"), request.getString("mailbox_id"), key)
+        check(code.mailbox == mailbox) { "Pairing request does not match this account." }
+        return PendingLink(token, email, code, pair.sk, request.getString("identity_key"))
+    }
+
     fun signIn(email: String, password: String): PendingLink? {
         val account = relay.loginAccount(JSONObject(AccountRequests.login(email, password)))
         check(account.optBoolean("email_confirmed")) { "Confirm your email before opening the vault." }
         val canonicalEmail = account.optString("email", email).trim().lowercase()
         val accountToken = account.getString("account_token")
         if (!account.isNull("mailbox_id")) {
-            val pair = Crypto.freshX()
-            val key = Bytes.b64e(pair.pk)
-            val request = relay.createDeviceLink(accountToken, key)
-            val code = DeviceLinkCode(request.getString("id"), request.getString("mailbox_id"), key)
-            check(code.mailbox == account.getString("mailbox_id")) { "Pairing request does not match this account." }
-            return PendingLink(accountToken, canonicalEmail, code, pair.sk, request.getString("identity_key"))
+            val mailbox = account.getString("mailbox_id")
+            if (account.optBoolean("restore_otp_required")) throw RestoreVerification(accountToken, canonicalEmail, mailbox)
+            return beginRestoreLink(accountToken, canonicalEmail, mailbox)
         }
         val fresh = account.optBoolean("setup_pending")
         check(fresh) { "This account has no active mailbox." }
@@ -245,6 +263,34 @@ class Session(private val relay: Relay) {
         val identity = Crypto.identityFromSeed(backup.optString("displayName", "me"), seed)
         enrollLinkedSeed(link, seed, identity, null, linkPrekeys(backup))
         runCatching { cancelLink(link) }
+    }
+
+    fun recoveryBackupStatus(): JSONObject = relay.req("GET", "/v1/accounts/vault-backup/status", token = token)
+
+    fun saveRecoveryBackup(value: String, version: String?) {
+        val secret = Bytes.b64d(value)
+        require(secret.size == 32 && Bytes.b64e(secret) == value) { "Invalid recovery key." }
+        val seed = recoverySeed ?: error("This device does not hold a recovery seed.")
+        val prekeys = linkPrekeys(androidPocket()) ?: error("This device does not hold mailbox keys.")
+        val salt = Bytes.random(32)
+        val nonce = Bytes.random(12)
+        val encodedSalt = Bytes.b64e(salt)
+        val context = Bytes.utf8("BLEEP-VAULT-BACKUP-v1|${id.mailboxId}|recovery-key-v1|$encodedSalt")
+        val contents = Bytes.utf8(JSONObject().put("seed", seed).put("name", id.displayName).put("prekeys", prekeys).toString())
+        val key = Crypto.kdf(secret, salt, "bleep-vault-backup-v1")
+        try {
+            val ciphertext = Crypto.aeadEncrypt(key, nonce, contents, context)
+            val opened = Crypto.aeadDecrypt(key, nonce, ciphertext, context)
+            try {
+                check(opened.contentEquals(contents) && Crypto.identityFromSeed(id.displayName, Bytes.b64d(seed)).mailboxId == id.mailboxId) {
+                    "Backup verification failed."
+                }
+            } finally { opened.fill(0) }
+            val payload = JSONObject().put("mailbox_id", id.mailboxId).put("credential_id", "recovery-key-v1")
+                .put("salt", encodedSalt).put("nonce", Bytes.b64e(nonce)).put("ciphertext", Bytes.b64e(ciphertext))
+            if (version != null) payload.put("expected_nonce", version)
+            relay.req("PUT", "/v1/accounts/vault-backup", payload, token)
+        } finally { key.fill(0); secret.fill(0); contents.fill(0) }
     }
 
     fun hasRecoveryKeyBackup(link: PendingLink): Boolean =

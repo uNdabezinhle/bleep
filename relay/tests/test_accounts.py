@@ -480,3 +480,77 @@ def test_confirm_gates_a_second_device(monkeypatch):
     finally:
         monkeypatch.setattr(settings, "smtp_host", "")
         monkeypatch.setattr(settings, "smtp_from", "")
+
+
+def test_restore_otp_is_attempt_bound_and_consumed_only_on_enrollment(monkeypatch):
+    sent = []
+    with client() as c:
+        account = c.post("/v1/accounts", json={"email": "restore@example.com", "password": "password1"}, headers=HDR).json()
+        body = register_body()
+        kp = body.pop("_kp")
+        box = c.post("/v1/mailboxes", json=body, headers=HDR)
+        assert box.status_code == 201
+        reg = {**body, **box.json(), "_kp": kp}
+        existing = sign_in_device(c, account["account_token"], reg, "existing")
+        monkeypatch.setattr("app.accounts.settings.bleep_restore_otp_enabled", True)
+        monkeypatch.setattr("app.accounts.smtp_configured", lambda: True)
+        monkeypatch.setattr("app.accounts._deliver_email", sent.append)
+        monkeypatch.setattr("app.accounts.secrets.randbelow", lambda _: 12345)
+        login = {"email": "restore@example.com", "password": "password1"}
+        first = c.post("/v1/accounts/login", json=login, headers=HDR).json()
+        second = c.post("/v1/accounts/login", json=login, headers=HDR).json()["account_token"]
+        assert first["restore_otp_required"]
+        token = first["account_token"]
+        key = b64e(bytes(range(32)))
+        links = "/v1/accounts/device-links"
+        code = "/v1/accounts/restore-code"
+        verify = code + "/verify"
+        backup = "/v1/accounts/vault-backup"
+        assert c.post(links, json={"recipient_key": key}, headers=auth(token)).status_code == 403
+        assert c.get(backup, headers=auth(token)).status_code == 403
+        sign_in_device(c, token, reg, "bypass", status=403)
+        assert c.post(code, headers=auth(token)).status_code == 204
+        assert "012345" in sent[0].get_body(("plain",)).get_content()
+        assert c.post(code, headers=auth(token)).status_code == 429
+        assert c.post(verify, json={"code": "012345"}, headers=auth(second)).status_code == 400
+        assert c.post(verify, json={"code": "000000"}, headers=auth(token)).status_code == 400
+        verified = c.post(verify, json={"code": "012345"}, headers=auth(token))
+        assert verified.status_code == 200, verified.text
+        proof = verified.json()["account_token"]
+        assert c.post(verify, json={"code": "012345"}, headers=auth(token)).status_code == 400
+        assert c.get(backup, headers=auth(proof)).status_code == 200
+        link = c.post(links, json={"recipient_key": key}, headers=auth(proof)).json()["id"]
+        sign_in_device(c, proof, reg, "unapproved", link, status=409)
+        assert c.put(f"{links}/{link}/{key}", json={"transfer": "opaque"}, headers=auth(existing["token"])).status_code == 204
+        linked = sign_in_device(c, proof, reg, "restored", link)
+        assert linked["mailbox_id"] == reg["mailbox_id"]
+        assert linked["device_id"] != existing["device_id"]
+        sign_in_device(c, proof, reg, "replay", status=403)
+        assert c.get("/v1/history", headers=auth(existing["token"])).status_code == 200
+
+        from datetime import timedelta
+        from app.util import utcnow
+
+        clock = utcnow() + timedelta(minutes=2)
+        monkeypatch.setattr("app.accounts.utcnow", lambda: clock)
+        assert c.post(code, headers=auth(second)).status_code == 204
+        for _ in range(5):
+            assert c.post(verify, json={"code": "000000"}, headers=auth(second)).status_code == 400
+        assert c.post(verify, json={"code": "012345"}, headers=auth(second)).status_code == 400
+        clock += timedelta(minutes=2)
+        assert c.post(code, headers=auth(second)).status_code == 204
+        clock += timedelta(minutes=11)
+        assert c.post(verify, json={"code": "012345"}, headers=auth(second)).status_code == 400
+
+        monkeypatch.setattr("app.accounts.settings.bleep_recovery_key_enabled", True)
+        backup_payload = {"credential_id": "recovery-key-v1", "salt": b64e(bytes(32)),
+                          "nonce": b64e(bytes(12)), "ciphertext": b64e(bytes(48))}
+        assert c.put(backup, json=backup_payload, headers=auth(existing["token"])).status_code == 204
+        assert c.post(code, headers=auth(second)).status_code == 204
+        recovered = c.post(verify, json={"code": "012345"}, headers=auth(second))
+        recovery_proof = recovered.json()["account_token"]
+        recovered_backup = c.get(backup, headers=auth(recovery_proof)).json()["backup"]
+        assert recovered_backup == {"mailbox_id": reg["mailbox_id"], **backup_payload}
+        restored = sign_in_device(c, recovery_proof, reg, "restored from backup")
+        assert restored["mailbox_id"] == reg["mailbox_id"]
+        assert restored["device_id"] not in (existing["device_id"], linked["device_id"])

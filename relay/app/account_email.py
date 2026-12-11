@@ -87,3 +87,21 @@ def build_account_email(sender: str, recipient: str, template: AccountEmail, lin
         subtype="html",
     )
     return msg
+
+
+def build_restore_email(sender: str, recipient: str, code: str) -> EmailMessage:
+    msg = EmailMessage()
+    msg["From"] = formataddr(("Bleep Support", sender))
+    msg["To"] = recipient
+    msg["Subject"] = "Your Bleep device verification code"
+    intro = "Enter this code in Bleep to continue restoring your mailbox on a new device."
+    expiry = "The code expires in 10 minutes. If you did not request it, you can ignore this email."
+    msg.set_content(f"Hi there,\n\n{intro}\n\n{code}\n\n{expiry}\n\nSincerely yours,\nBleep Support\n")
+    msg.add_alternative(
+        f'<section style="font-family:Arial,sans-serif;color:#18263a;padding:24px">'
+        f'<h1>Bleep device verification</h1><p>{intro}</p>'
+        f'<p style="font-size:30px;font-weight:bold;letter-spacing:6px">{escape(code)}</p>'
+        f'<p>{expiry}</p><p>Sincerely yours,<br>Bleep Support</p></section>',
+        subtype="html",
+    )
+    return msg

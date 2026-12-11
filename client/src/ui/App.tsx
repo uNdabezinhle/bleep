@@ -551,7 +551,7 @@ function RegisterFlow({
   }, [confirmToken]);
 
   if (signInAccount?.mailbox_id) {
-    return <LinkDevice account={signInAccount} onDone={onDone} onCancel={() => setSignInAccount(null)} />;
+    return <RestoreDevice account={signInAccount} onDone={onDone} onCancel={() => setSignInAccount(null)} />;
   }
 
   return (
@@ -1935,6 +1935,47 @@ function SettingsPane({ slide, onSlide, onErased }: { slide: number; onSlide: (i
   );
 }
 
+function RestoreDevice({ account, onDone, onCancel }: {
+  account: Awaited<ReturnType<typeof rt.authenticateSignIn>>;
+  onDone: () => void;
+  onCancel: () => void;
+}) {
+  const [token, setToken] = useState("");
+  const [code, setCode] = useState("");
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const restoreAccount = useMemo(() => ({ ...account, account_token: token || account.account_token }), [account, token]);
+  if (!account.restore_otp_required || token) {
+    return <LinkDevice account={restoreAccount} onDone={onDone} onCancel={onCancel} />;
+  }
+  const perform = async (action: () => Promise<void>) => {
+    setBusy(true); setError("");
+    try { await action(); }
+    catch (reason) { setError((reason as Error).message); }
+    finally { setBusy(false); }
+  };
+  return <div className="screen invite-screen"><form className="signin-panel card" onSubmit={(event) => {
+    event.preventDefault();
+    if (!busy && sent && /^[0-9]{6}$/.test(code)) void perform(async () => {
+      const result = await api.verifyRestoreCode(account.account_token, code);
+      setCode(""); setToken(result.account_token);
+    });
+  }}>
+    <h1>Use my existing mailbox</h1>
+    <p className="note">Verify your email, then approve this device or use your saved recovery key.</p>
+    {sent && <><p role="status">We sent a code to {account.email}.</p>
+      <label>Verification code <input inputMode="numeric" autoComplete="one-time-code" value={code}
+        onChange={(event) => setCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6))} /></label>
+      <button className="primary" disabled={busy || code.length !== 6}>Verify code</button></>}
+    <button type="button" className="ghost" disabled={busy} onClick={() => void perform(async () => {
+      await api.sendRestoreCode(account.account_token); setSent(true); setCode("");
+    })}>{sent ? "Resend code" : "Email me a code"}</button>
+    <button type="button" className="ghost" onClick={onCancel}>Back to sign in</button>
+    {error && <p role="alert" className="warn">{error}</p>}
+  </form></div>;
+}
+
 function LinkDevice({ account, onDone, onCancel }: {
   account: Awaited<ReturnType<typeof rt.authenticateSignIn>>;
   onDone: () => void;
@@ -1998,7 +2039,7 @@ function LinkDevice({ account, onDone, onCancel }: {
   return (
     <div className="screen invite-screen">
       <div className="signin-panel card">
-        <h1>{freshStart ? "Start fresh" : approved ? "Set a vault PIN" : "Link this device"}</h1>
+        <h1>{freshStart ? "Start fresh" : approved ? "Set a vault PIN" : "Use my existing mailbox"}</h1>
         {freshStart ? (
           <form onSubmit={async (e) => {
             e.preventDefault();

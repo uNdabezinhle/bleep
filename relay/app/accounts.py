@@ -6,27 +6,29 @@ The identity private key is not accepted here.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
 import secrets
 import smtplib
 import ssl
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
-from .account_email import CONFIRM_ADDRESS, RESET_PASSWORD, AccountEmail, build_account_email
+from .account_email import CONFIRM_ADDRESS, RESET_PASSWORD, AccountEmail, build_account_email, build_restore_email
 from .auth import Principal, consume_challenge, mint_account_token, mint_token, parse_account_token, require_mailbox
 from .b64 import b64d, b64e
 from .config import settings
 from .crypto import auth_message, verify_ed25519
 from .db import get_session
-from .models import Account, ConfirmToken, Device, DeviceLink, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken, VaultBackup
+from .models import Account, ConfirmToken, Device, DeviceLink, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken, RestoreChallenge, VaultBackup
 from .rate import check
 from .util import HANDLE_RE, client_ip, hour_band, identity_fields, new_id, require_region, utcnow, valid_mailbox_id
 
@@ -135,7 +137,37 @@ def _hash_cred(value: str) -> str:
 def require_account(authorization: str | None = Header(default=None)) -> str:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="account token required")
-    return parse_account_token(authorization.split(" ", 1)[1].strip())
+    token, _ = _restore_credentials(authorization)
+    return parse_account_token(token)
+
+
+def _restore_credentials(authorization: str | None) -> tuple[str, str]:
+    value = (authorization or "").partition(" ")[2].strip()
+    token, _, proof = value.partition("~")
+    return token, proof
+
+
+def _restore_digest(kind: str, *parts: str) -> str:
+    body = "|".join(("bleep-restore-v1", kind, *parts)).encode()
+    return hmac.new(settings.bleep_token_secret.encode(), body, hashlib.sha256).hexdigest()
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+async def _require_restore(session: AsyncSession, account_id: str, mailbox_id: str,
+                           authorization: str | None) -> RestoreChallenge | None:
+    if not settings.bleep_restore_otp_enabled:
+        return None
+    token, proof = _restore_credentials(authorization)
+    row = await session.get(RestoreChallenge, account_id)
+    attempt = _hash_cred(token)
+    if (not row or row.mailbox_id != mailbox_id or row.attempt != attempt or _aware(row.expires_at) <= utcnow()
+            or not row.proof_digest or not proof or
+            not hmac.compare_digest(row.proof_digest, _restore_digest("proof", account_id, mailbox_id, attempt, proof))):
+        raise HTTPException(status_code=403, detail="Verify your email to restore this mailbox.")
+    return row
 
 
 async def guard_device(principal: Principal, session: AsyncSession) -> Mailbox:
@@ -161,6 +193,10 @@ def smtp_configured() -> bool:
 
 def _send_link(email: str, template: AccountEmail, link: str) -> None:
     msg = build_account_email(settings.smtp_from, email, template, link)
+    _deliver_email(msg)
+
+
+def _deliver_email(msg) -> None:
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as smtp:
         smtp.starttls(context=ssl.create_default_context())
         if settings.smtp_user:
@@ -256,17 +292,104 @@ async def login_account(
         "account_token": mint_account_token(row.id),
         "mailbox_id": box.id if box else None,
         "email": row.email,
+        "restore_otp_required": settings.bleep_restore_otp_enabled and box is not None,
         "setup_pending": row.email_confirmed and prior_mailbox is None,
         "email_confirmed": row.email_confirmed,
     }
 
 
-@router.get("/v1/accounts/vault-backup")
-async def get_vault_backup(
+class RestoreCodeIn(BaseModel):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+async def _restore_owner(account_id: str, session: AsyncSession):
+    if not settings.bleep_restore_otp_enabled:
+        raise HTTPException(status_code=404, detail="Email verification unavailable")
+    await session.execute(update(Account).where(Account.id == account_id).values(id=account_id))
+    account = await session.get(Account, account_id)
+    box = await session.scalar(select(Mailbox).where(Mailbox.account_id == account_id, Mailbox.unlink_dead.is_(False)))
+    if not account or not account.email_confirmed or not box:
+        raise HTTPException(status_code=404, detail="Active mailbox required")
+    return account, box
+
+
+@router.post("/v1/accounts/restore-code", status_code=204)
+async def send_restore_code(
+    request: Request,
+    authorization: str | None = Header(default=None),
     account_id: str = Depends(require_account),
     session: AsyncSession = Depends(get_session),
     _region: str = Depends(require_region),
 ):
+    check(f"restore-send-ip:{client_ip(request)}", 15, window=600)
+    check(f"restore-send:{account_id}", 5, window=600)
+    account, box = await _restore_owner(account_id, session)
+    if not smtp_configured():
+        raise HTTPException(status_code=503, detail="Verification email is unavailable.")
+    now = utcnow()
+    previous = await session.get(RestoreChallenge, account_id)
+    if previous and _aware(previous.created_at) + timedelta(seconds=60) > now:
+        raise HTTPException(status_code=429, detail="Wait 60 seconds before requesting another code.")
+    attempt = _hash_cred(_restore_credentials(authorization)[0])
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    try:
+        await run_in_threadpool(_deliver_email, build_restore_email(settings.smtp_from, account.email, code))
+    except (OSError, smtplib.SMTPException):
+        raise HTTPException(status_code=503, detail="Verification email could not be sent.") from None
+    row = previous or RestoreChallenge(account_id=account_id)
+    row.mailbox_id = box.id
+    row.attempt = attempt
+    row.code_digest = _restore_digest("code", account_id, box.id, attempt, code)
+    row.proof_digest = None
+    row.failures = 0
+    row.created_at = now
+    row.expires_at = now + timedelta(minutes=10)
+    session.add(row)
+    await session.commit()
+
+
+@router.post("/v1/accounts/restore-code/verify")
+async def verify_restore_code(
+    body: RestoreCodeIn,
+    request: Request,
+    response: Response,
+    authorization: str | None = Header(default=None),
+    account_id: str = Depends(require_account),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    check(f"restore-verify-ip:{client_ip(request)}", 40, window=600)
+    _, box = await _restore_owner(account_id, session)
+    token, _ = _restore_credentials(authorization)
+    attempt = _hash_cred(token)
+    row = await session.get(RestoreChallenge, account_id)
+    error = HTTPException(status_code=400, detail="Code invalid or expired. Request a new code.")
+    if (not row or row.attempt != attempt or row.mailbox_id != box.id or row.proof_digest
+            or _aware(row.expires_at) <= utcnow() or row.failures >= 5):
+        raise error
+    if not hmac.compare_digest(row.code_digest, _restore_digest("code", account_id, box.id, attempt, body.code)):
+        row.failures += 1
+        await session.commit()
+        raise error
+    proof = secrets.token_urlsafe(32)
+    row.proof_digest = _restore_digest("proof", account_id, box.id, attempt, proof)
+    row.expires_at = utcnow() + timedelta(minutes=10)
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"account_token": f"{token}~{proof}"}
+
+
+@router.get("/v1/accounts/vault-backup")
+async def get_vault_backup(
+    authorization: str | None = Header(default=None),
+    account_id: str = Depends(require_account),
+    session: AsyncSession = Depends(get_session),
+    _region: str = Depends(require_region),
+):
+    if settings.bleep_restore_otp_enabled:
+        mailbox_id = await session.scalar(select(Mailbox.id).where(Mailbox.account_id == account_id, Mailbox.unlink_dead.is_(False)))
+        if mailbox_id:
+            await _require_restore(session, account_id, mailbox_id, authorization)
     row = await session.get(VaultBackup, account_id)
     if not row:
         return {"backup": None}
@@ -349,6 +472,7 @@ async def delete_vault_backup(
 @router.post("/v1/accounts/device-links", status_code=201)
 async def create_device_link(
     body: DeviceLinkIn,
+    authorization: str | None = Header(default=None),
     account_id: str = Depends(require_account),
     session: AsyncSession = Depends(get_session),
     _region: str = Depends(require_region),
@@ -363,6 +487,7 @@ async def create_device_link(
     account = await session.get(Account, account_id)
     if not box or not account or not account.email_confirmed:
         raise HTTPException(status_code=404, detail="active mailbox required")
+    await _require_restore(session, account_id, box.id, authorization)
     link = DeviceLink(id=new_id(16), account_id=account_id, mailbox_id=box.id,
                       recipient_key=body.recipient_key, expires_at=utcnow() + timedelta(minutes=5))
     session.add(link)
@@ -381,6 +506,7 @@ def _active_link(link_id: str, account_id: str):
 @router.get("/v1/accounts/device-links/{link_id}")
 async def get_device_link(
     link_id: str,
+    authorization: str | None = Header(default=None),
     account_id: str = Depends(require_account),
     session: AsyncSession = Depends(get_session),
     _region: str = Depends(require_region),
@@ -388,6 +514,7 @@ async def get_device_link(
     link = await session.scalar(select(DeviceLink).where(*_active_link(link_id, account_id)))
     if not link:
         raise HTTPException(status_code=404, detail="pairing request expired or cancelled")
+    await _require_restore(session, account_id, link.mailbox_id, authorization)
     return {"transfer": link.transfer}
 
 
@@ -449,6 +576,7 @@ async def change_password(
 @router.post("/v1/accounts/devices", status_code=201)
 async def add_device(
     body: DeviceIn,
+    authorization: str | None = Header(default=None),
     account_id: str = Depends(require_account),
     session: AsyncSession = Depends(get_session),
     _region: str = Depends(require_region),
@@ -480,6 +608,9 @@ async def add_device(
         linked = await session.scalar(select(Mailbox.id).where(Mailbox.account_id == account_id).limit(1))
         if linked is not None:
             raise HTTPException(status_code=409, detail="account already has a mailbox")
+    restore = None
+    if old_box or box.account_id:
+        restore = await _require_restore(session, account_id, (old_box or box).id, authorization)
     try:
         sig = b64d(body.signature_b64)
     except Exception as exc:
@@ -520,6 +651,9 @@ async def add_device(
         erase_requested=False,
     )
     session.add(dev)
+    if restore is not None:
+        restore.proof_digest = None
+        restore.failures = 5
     from .shortid import assign_short_id
 
     short_id = await assign_short_id(session, box)

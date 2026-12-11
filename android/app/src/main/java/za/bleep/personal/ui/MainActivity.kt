@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
@@ -293,6 +294,7 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
     var err by remember { mutableStateOf(errIn) }
     var notice by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var restoreAttempt by remember { mutableStateOf<Session.RestoreVerification?>(null) }
     var pendingLink by remember { mutableStateOf<Session.PendingLink?>(null) }
     val scope = rememberCoroutineScope()
     val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
@@ -313,6 +315,13 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
                 err = e.message ?: "confirm failed"
             }
         }
+    }
+    restoreAttempt?.let { attempt ->
+        AndroidRestoreVerification(session, attempt, onVerified = { link ->
+            restoreAttempt = null
+            pendingLink = link
+        }, onCancel = { restoreAttempt = null })
+        return
     }
     pendingLink?.let { link ->
         AndroidLinkPane(session, link, onOpen) { pendingLink = null }
@@ -400,6 +409,9 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
                         if (session.lastDetail.isNotBlank()) notice = session.lastDetail
                         onOpen(pin)
                     }
+                } catch (e: Session.RestoreVerification) {
+                    password = ""
+                    restoreAttempt = e
                 } catch (e: RegionMismatch) {
                     err = e.message ?: "region"
                 } catch (e: Exception) {
@@ -422,6 +434,51 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
             }
         }) { Text("Forgot password", color = Mute) }
         if (mode != "reset") TextButton(onClick = { mode = "reset" }) { Text("I have a reset token", color = Mute) }
+    }
+}
+
+@Composable
+private fun AndroidRestoreVerification(
+    session: Session,
+    attempt: Session.RestoreVerification,
+    onVerified: (Session.PendingLink) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var code by remember { mutableStateOf("") }
+    var sent by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    fun perform(action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        error = ""
+        scope.launch {
+            try { action() }
+            catch (failure: kotlinx.coroutines.CancellationException) { throw failure }
+            catch (failure: Exception) { error = failure.message ?: "Email verification failed." }
+            finally { busy = false }
+        }
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Use my existing mailbox", color = TextC, fontSize = 26.sp)
+        Text("Verify your email, then approve this device or use your saved recovery key.", color = TextC)
+        if (sent) {
+            Text("We sent a code to ${attempt.email}.", color = Mute)
+            Field("Verification code", code) { code = it.filter { char -> char in '0'..'9' }.take(6) }
+            TextButton(enabled = !busy && code.length == 6, onClick = {
+                perform { onVerified(withContext(Dispatchers.IO) { session.verifyRestoreCode(attempt, code) }) }
+            }) { Text("Verify code") }
+        }
+        TextButton(enabled = !busy, onClick = {
+            perform {
+                withContext(Dispatchers.IO) { session.sendRestoreCode(attempt) }
+                sent = true
+                code = ""
+            }
+        }) { Text(if (sent) "Resend code" else "Email me a code") }
+        TextButton(onClick = onCancel) { Text("Back to sign in") }
+        if (error.isNotEmpty()) Text(error, color = Bad)
     }
 }
 
@@ -753,6 +810,14 @@ fun MePane(session: Session, bump: () -> Unit, onPin: (String) -> Unit, onErased
     var nextPass by remember { mutableStateOf("") }
     var nextPin by remember { mutableStateOf("") }
     var deviceRows by remember { mutableStateOf(org.json.JSONArray()) }
+    var backupStatus by remember { mutableStateOf<org.json.JSONObject?>(null) }
+    var recoveryCandidate by remember { mutableStateOf("") }
+    var recoveryConfirmation by remember { mutableStateOf("") }
+    var recoveryPin by remember { mutableStateOf("") }
+    var recoveryBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(session.token) {
+        backupStatus = withContext(Dispatchers.IO) { runCatching { session.recoveryBackupStatus() }.getOrNull() }
+    }
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
@@ -829,6 +894,40 @@ fun MePane(session: Session, bump: () -> Unit, onPin: (String) -> Unit, onErased
             color = Mute,
             fontSize = 12.sp,
         )
+        if (backupStatus?.optBoolean("allows_recovery_key") == true) {
+            Text("Vault recovery", color = TextC)
+            if (recoveryCandidate.isEmpty()) {
+                TextButton(onClick = {
+                    recoveryCandidate = Bytes.b64e(Bytes.random(32))
+                }) { Text(if (backupStatus?.optBoolean("ready") == true) "Replace vault backup" else "Set up recovery key") }
+            } else {
+                Text("Save this key somewhere private, then enter it again to confirm.", color = TextC)
+                SelectionContainer { Text(recoveryCandidate, color = Amber) }
+                Field("Confirm recovery key", recoveryConfirmation, password = true) { recoveryConfirmation = it }
+                Field("Vault PIN", recoveryPin, password = true) { recoveryPin = it }
+                TextButton(enabled = !recoveryBusy && recoveryConfirmation.trim() == recoveryCandidate && recoveryPin.isNotEmpty(), onClick = {
+                    recoveryBusy = true
+                    scope.launch {
+                        try {
+                            val version = backupStatus?.optString("version")?.takeIf { it.isNotBlank() && it != "null" }
+                            withContext(Dispatchers.IO) {
+                                check(runCatching { app.vault.load(recoveryPin) }.isSuccess) { "Could not verify your vault PIN." }
+                                session.saveRecoveryBackup(recoveryCandidate, version)
+                            }
+                            recoveryCandidate = ""
+                            recoveryConfirmation = ""
+                            backupStatus = withContext(Dispatchers.IO) { session.recoveryBackupStatus() }
+                            note = "Recovery key backup saved."
+                        } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+                        catch (error: Exception) { note = error.message ?: "Could not save the recovery backup." }
+                        finally { recoveryPin = ""; recoveryBusy = false }
+                    }
+                }) { Text("Save recovery backup") }
+                TextButton(enabled = !recoveryBusy, onClick = {
+                    recoveryCandidate = ""; recoveryConfirmation = ""; recoveryPin = ""
+                }) { Text("Cancel") }
+            }
+        }
         val listenCtx = androidx.compose.ui.platform.LocalContext.current
         val askListen = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) return@rememberLauncherForActivityResult

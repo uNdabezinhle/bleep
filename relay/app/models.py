@@ -156,6 +156,19 @@ class Device(Base):
     erase_requested: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class RestoreChallenge(Base):
+    __tablename__ = "restore_challenges"
+
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    mailbox_id: Mapped[str] = mapped_column(String(64))
+    attempt: Mapped[str] = mapped_column(String(64))
+    code_digest: Mapped[str] = mapped_column(String(64))
+    proof_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    failures: Mapped[int] = mapped_column(Integer, default=0)
+
+
 class DeviceLink(Base):
     __tablename__ = "device_links"
 

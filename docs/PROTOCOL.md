@@ -304,6 +304,37 @@ To replace a backup, the web client verifies the candidate locally and
 sends the currently observed version in `expected_nonce`. A stale version
 returns 409 and leaves the stored backup intact.
 
+### Email verification for mailbox restore
+
+When `BLEEP_RESTORE_OTP_ENABLED` is enabled, sign-in for an existing mailbox
+returns `restore_otp_required`. The new client can request a code with
+`POST /v1/accounts/restore-code` and submit it with
+`POST /v1/accounts/restore-code/verify`. The relay sends a six-digit code
+to the verified account email. The code is valid for ten minutes, with a
+60-second resend cooldown and five attempts per challenge. Each resend
+replaces the previous challenge.
+
+Verification returns a short-lived account token augmented with an
+enrollment proof. Use it for pairing, backup download, and enrollment.
+The server binds the proof to the sign-in attempt and current mailbox,
+and consumes it in the enrollment transaction. Existing device tokens
+continue to work. The OTP cannot decrypt a backup or supply the mailbox
+signature. Web and Android can provision the same recovery-key format
+when `BLEEP_RECOVERY_KEY_ENABLED` is enabled.
+
+The relay creates `restore_challenges` on startup. Keep the OTP flag off
+until both clients support it. Use configured SMTP and test pairing and
+recovery in staging before enabling it in production.
+
+For the cross-client test, run `python -m tests.restore_relay` from
+`relay/`. It starts a disposable loopback relay on port 18753 with
+mock email and four throwaway accounts. Set `BLEEP_RESTORE_TEST_RELAY`
+to `http://127.0.0.1:18753` and `BLEEP_RESTORE_TEST_DIR` to the same
+new empty temporary directory for both test processes. Run
+`npm test -- src/protocol/restore.live.test.ts` from `client/` and
+`gradlew testDebugUnitTest --tests '*RestoreInteropTest'` from `android/`
+concurrently.
+
 ### Communities pilot
 
 `BLEEP_COMMUNITIES_ENABLED` enables the separate account-scoped

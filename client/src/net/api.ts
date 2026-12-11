@@ -105,6 +105,10 @@ export const api = {
       headers: headers(accountToken),
       body: JSON.stringify({ current_password, new_password }),
     }),
+  sendRestoreCode: (token: string) =>
+    req("/v1/accounts/restore-code", { method: "POST", headers: headers(token) }),
+  verifyRestoreCode: (token: string, code: string) =>
+    req("/v1/accounts/restore-code/verify", { method: "POST", headers: headers(token), body: JSON.stringify({ code }) }) as Promise<{ account_token: string }>,
   createDeviceLink: (token: string, recipient_key: string) =>
     req("/v1/accounts/device-links", { method: "POST", headers: headers(token), body: JSON.stringify({ recipient_key }) }),
   vaultBackup: (token: string) =>
