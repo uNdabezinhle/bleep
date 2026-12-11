@@ -17,6 +17,7 @@ import { SlideTabs } from "./SlideTabs";
 import { guardianPause, type Hit } from "../guardian/engine";
 import type { Message, Peer, Thread } from "../types";
 
+import { BleepLive } from "./BleepLive";
 import { BleepLogo } from "./BleepLogo";
 import { Dialler } from "./Dialler";
 
@@ -25,7 +26,7 @@ import { BleepCalendar } from "./Calendar";
 import { Marketplace } from "./Marketplace";
 import { BleepGames } from "./Games";
 
-type Tab = "chats" | "calls" | "requests" | "updates" | "communities" | "guardian" | "calendar" | "marketplace" | "games" | "you";
+type Tab = "chats" | "calls" | "requests" | "updates" | "communities" | "guardian" | "calendar" | "marketplace" | "live" | "games" | "you";
 const YOU_SLIDES = ["Profile", "Account", "Lock", "Export", "About", "Danger"] as const;
 type Gate = "boot" | "setup" | "lock" | "app";
 
@@ -184,6 +185,9 @@ export function App({ path = "/app" }: { path?: string }) {
     };
   }, []);
 
+  if (path === "/live" || path.startsWith("/live/")) {
+    return <BleepLive id={path.split("/")[2]} token={gate === "app" && !rt.locked ? rt.token ?? undefined : undefined} />;
+  }
   const resetToken = new URLSearchParams(location.search).get("reset");
   const confirmToken = new URLSearchParams(location.search).get("confirm");
   if (path === "/register" || path === "/signin" || resetToken || confirmToken) {
@@ -193,7 +197,8 @@ export function App({ path = "/app" }: { path?: string }) {
       params.delete("reset");
       params.delete("confirm");
       const q = params.toString();
-      navigate(q ? `/app?${q}` : "/app");
+      const liveId = params.get("live");
+      navigate(liveId && /^[a-f0-9]{32}$/.test(liveId) ? "/live/" + liveId : q ? `/app?${q}` : "/app");
       setSignInMailbox(null);
       setGate("app");
     };
@@ -274,7 +279,7 @@ export function App({ path = "/app" }: { path?: string }) {
             ["calls", "Calls", ICON.phone],
             ["you", "You", "M12 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 19c1.5-3 10.5-3 12 0"],
           ] as const).map(([id, label, d]) => {
-            const active = tab === id || (id === "chats" && tab === "requests") || (id === "you" && ["guardian", "marketplace", "games"].includes(tab)) || (id === "calls" && tab === "calendar");
+            const active = tab === id || (id === "chats" && tab === "requests") || (id === "you" && ["guardian", "marketplace", "live", "games"].includes(tab)) || (id === "calls" && tab === "calendar");
             return <button key={id} className={active ? "on" : ""} aria-current={active ? "page" : undefined} onClick={() => { setTab(id); if (id !== "chats") setThreadId(null); void rt.poll(); }}>
               <span className="dock-mark"><Icon d={d} />
                 {id === "chats" && snap.requests.length > 0 && <span className="count" aria-label={`${snap.requests.length} requests`}>{snap.requests.length}</span>}
@@ -376,6 +381,7 @@ export function App({ path = "/app" }: { path?: string }) {
             {tab === "calendar" && <BleepCalendar runtime={rt} targetId={calendarTarget} onTargetOpened={() => setCalendarTarget(undefined)} checkInGuest={checkInGuest} onCheckInOpened={() => setCheckInGuest(undefined)} source={planSource} onSourceUsed={() => setPlanSource(undefined)} onOpenSource={(message) => {
               setJumpTo(message.id); setThreadId(message.threadId); setListMode("chats"); setTab("chats");
             }} />}
+            {tab === "live" && rt.token && <BleepLive token={rt.token} embedded />}
             {tab === "marketplace" && rt.token && <Marketplace token={rt.token} />}
             {tab === "games" && <BleepGames />}
             {tab === "communities" && rt.token && <Communities token={rt.token} name={snap.identity.displayName} />}
@@ -418,6 +424,7 @@ export function App({ path = "/app" }: { path?: string }) {
                 <div className="calendar-tools" aria-label="Bleep tools">
                   <button className="ghost top-action" onClick={() => setTab("calendar")}>Calendar</button>
                   <button className="ghost top-action" onClick={() => setTab("marketplace")}>Marketplace</button>
+                  <button className="ghost top-action" onClick={() => setTab("live")}>BleepLive</button>
                   <button className="ghost top-action" onClick={() => setTab("games")}>Games</button>
                   <button className="ghost top-action" onClick={() => setTab("guardian")}>Guardian</button>
                 </div>
@@ -536,6 +543,7 @@ function RegisterFlow({
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
   const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
   const [pin, setPin] = useState("");
   const [signInAccount, setSignInAccount] = useState<Awaited<ReturnType<typeof rt.authenticateSignIn>> | null>(null);
   const [busy, setBusy] = useState(false);
@@ -593,7 +601,7 @@ function RegisterFlow({
               if (password !== again) throw new Error("Passwords do not match.");
               if (pin.length < 4) throw new Error("PIN should be 4 characters or more.");
               if (!name.trim()) throw new Error("Add a display name.");
-              const detail = await rt.signUp(email, password, name, pin, freshRecoverySeed());
+              const detail = await rt.signUp(email, password, name, pin, freshRecoverySeed(), username);
               if (!rt.snap) {
                 setNotice(detail);
                 setMode("signin");
@@ -608,7 +616,7 @@ function RegisterFlow({
           }}
         >
           <div className="chip">ZA-JHB</div>
-          <BleepLogo />
+          <BleepLogo animated />
           <h1>{signInAccount ? "Set up this device" : mode === "signin" ? "Sign in" : mode === "reset" ? "New password" : "Create an account"}</h1>
           {mode !== "reset" && !signInAccount && (
             <>
@@ -625,6 +633,10 @@ function RegisterFlow({
             <>
               <label>Password again</label>
               <input value={again} onChange={(e) => setAgain(e.target.value)} type="password" required />
+              <label htmlFor="account-username">Username</label>
+              <input id="account-username" value={username} onChange={(e) => setUsername(e.target.value.toLowerCase())}
+                autoComplete="username" autoCapitalize="none" spellCheck={false} required pattern="[a-z][a-z0-9_]{2,23}" placeholder="lebo" />
+              <p className="note">Your username is published as your Bleep handle. Use 3 to 24 letters, digits, or underscores, starting with a letter.</p>
               <label>Display name</label>
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Lebo" />
             </>
@@ -1799,8 +1811,8 @@ function SettingsPane({ slide, onSlide, onErased }: { slide: number; onSlide: (i
         </section>
         <section>
           <div id="handle-control">
-            <h3>Optional handle</h3>
-            <p className="note">Opt-in publish. Other accounts can search a handle prefix of two or more characters. Email and display name are not searchable.</p>
+            <h3>Bleep handle</h3>
+            <p className="note">Other accounts can find your published handle. You can change or remove it here.</p>
             <input value={handle} onChange={(e) => setHandle(e.target.value)} placeholder="lebo" />
             <button className="primary" onClick={() => void rt.publishHandle(handle)}>Publish handle</button>
             {s.handle && <button className="ghost" onClick={() => void rt.unpublishHandle().then(() => setHandle(""))}>Remove handle</button>}

@@ -29,6 +29,7 @@ android {
 }
 
 dependencies {
+    implementation("com.github.pedroSG94.RootEncoder:library:2.4.9")
     val composeBom = platform("androidx.compose:compose-bom:2024.06.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

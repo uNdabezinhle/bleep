@@ -1,0 +1,408 @@
+﻿package za.bleep.personal.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import com.pedro.common.ConnectChecker
+import com.pedro.library.generic.GenericStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import za.bleep.personal.protocol.Session
+import java.net.URI
+import java.security.KeyStore
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+
+private val categories = listOf("gaming", "music", "sports", "talk", "creative", "other")
+
+private fun liveIngestTrustManager(host: String): X509TrustManager {
+    val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+    factory.init(null as KeyStore?)
+    val platform = factory.trustManagers.filterIsInstance<X509TrustManager>().single()
+    return object : X509TrustManager by platform {
+        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+            platform.checkServerTrusted(chain, authType)
+            val matches = chain.firstOrNull()?.subjectAlternativeNames.orEmpty().any { name ->
+                name.getOrNull(0) == 2 && host.equals(name.getOrNull(1) as? String, ignoreCase = true)
+            }
+            if (!matches) throw CertificateException("The ingest certificate does not name the BleepLive host.")
+        }
+    }
+}
+
+@Composable
+fun BleepLivePane(session: Session) {
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf<JSONObject?>(null) }
+    var view by remember { mutableStateOf("live") }
+    var query by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("") }
+    var items by remember { mutableStateOf(JSONArray()) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    var studio by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var offset by remember { mutableIntStateOf(0) }
+    var next by remember { mutableStateOf<Int?>(null) }
+    var generation by remember { mutableIntStateOf(0) }
+    LaunchedEffect(session) {
+        try { status = withContext(Dispatchers.IO) { session.live("/status") } }
+        catch (failure: Exception) { if (failure is CancellationException) throw failure; error = "BleepLive is unavailable." }
+    }
+    LaunchedEffect(status, view, query, category, selected, offset, generation) {
+        if (status?.optBoolean("enabled") != true || selected != null) return@LaunchedEffect
+        delay(200)
+        try {
+            val filter = if (category.isEmpty()) "" else "&category=" + Uri.encode(category)
+            val response = withContext(Dispatchers.IO) {
+                session.live(if (view == "reports") "/reports" else "/broadcasts?view=$view&q=${Uri.encode(query)}&offset=$offset$filter")
+            }
+            items = response.optJSONArray("items") ?: JSONArray()
+            next = response.optInt("next").takeIf { it > 0 }
+            error = ""
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            error = failure.message ?: "Could not load BleepLive."
+        }
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (error.isNotEmpty()) Text(error)
+        if (status == null) { Text("Loading BleepLive"); return@Column }
+        if (status?.optBoolean("enabled") != true) { Text("BleepLive is unavailable."); return@Column }
+        if (status?.optBoolean("can_broadcast") == true) TextButton(onClick = { studio = !studio }) {
+            Text(if (studio) "Close studio" else "Creator studio")
+        }
+        if (studio) AndroidLiveStudio(session) { selected = it }
+        val id = selected
+        if (id != null) {
+            TextButton(onClick = { selected = null }) { Text("Browse broadcasts") }
+            key(id) { LiveWatch(session, id) }
+            return@Column
+        }
+        Row {
+            listOf("live" to "Live", "following" to "Following", "replays" to "Replays").forEach { (mode, label) ->
+                TextButton(onClick = { view = mode; offset = 0 }) { Text(label) }
+            }
+        }
+        if (status?.optBoolean("can_broadcast") == true) TextButton(onClick = { view = "mine"; offset = 0 }) { Text("My broadcasts") }
+        if (status?.optBoolean("moderator") == true) TextButton(onClick = { view = "reports" }) { Text("Reports") }
+        if (view != "reports") {
+            Field("Search by title or handle", query) { query = it.take(120); offset = 0 }
+            CategoryPicker(category.ifEmpty { "All categories" }, true) { category = it; offset = 0 }
+        }
+        if (items.length() == 0) Text("No broadcasts to show.")
+        for (index in 0 until items.length()) {
+            val item = items.getJSONObject(index)
+            if (view == "reports") {
+                Text(item.optString("reason"))
+                TextButton(onClick = { selected = item.getString("broadcast_id") }) { Text("Review broadcast") }
+                TextButton(onClick = {
+                    scope.launch {
+                        try { withContext(Dispatchers.IO) { session.live("/reports/" + item.getString("id"), "DELETE") }; generation++ }
+                        catch (failure: Exception) { if (failure is CancellationException) throw failure; error = "Could not resolve the report." }
+                    }
+                }) { Text("Resolve") }
+            } else {
+                TextButton(onClick = { selected = item.getString("id") }) { Text(item.getString("title")) }
+                Text("@${item.getString("channel")} · ${item.getString("category")}")
+            }
+        }
+        if (offset > 0) TextButton(onClick = { offset = (offset - 24).coerceAtLeast(0) }) { Text("Previous") }
+        next?.let { page -> TextButton(onClick = { offset = page }) { Text("Next") } }
+    }
+}
+
+@Composable
+private fun CategoryPicker(value: String, all: Boolean = false, choose: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Column {
+        TextButton(onClick = { expanded = true }) { Text("Category · $value") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            val options = if (all) listOf("") + categories else categories
+            options.forEach { item ->
+                DropdownMenuItem(text = { Text(item.ifEmpty { "All categories" }) }, onClick = { expanded = false; choose(item) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveWatch(session: Session, id: String) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val path = "/broadcasts/$id"
+    var item by remember { mutableStateOf<JSONObject?>(null) }
+    var chat by remember { mutableStateOf(JSONArray()) }
+    var message by remember { mutableStateOf("") }
+    var reportId by remember { mutableStateOf<String?>(null) }
+    var reportReason by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var notice by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    suspend fun refresh() { item = withContext(Dispatchers.IO) { session.live(path) } }
+    fun action(suffix: String, method: String, body: JSONObject? = null, success: () -> Unit = {}) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { session.live(path + suffix, method, body) }
+                success()
+                refresh()
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                error = failure.message ?: "Could not update the broadcast."
+            } finally { busy = false }
+        }
+    }
+    LaunchedEffect(id) {
+        while (true) {
+            try { refresh() }
+            catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                item = null; error = "Broadcast unavailable."
+            }
+            delay(4000)
+        }
+    }
+    val current = item
+    val live = current?.optString("state") == "live"
+    LaunchedEffect(id, live) {
+        if (!live) return@LaunchedEffect
+        while (true) {
+            val events = Channel<JSONArray>(Channel.CONFLATED)
+            val socket = session.liveChat(id, object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    runCatching { JSONObject(text).getJSONArray("items") }.getOrNull()?.let { events.trySend(it) }
+                }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { events.close() }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { events.close() }
+            })
+            try { for (messages in events) chat = messages }
+            finally { socket.close(1000, null); events.cancel() }
+            delay(2500)
+        }
+    }
+    if (error.isNotEmpty()) Text(error)
+    if (notice.isNotEmpty()) Text(notice)
+    if (current == null) return
+    Text(current.getString("title"))
+    Text("@${current.getString("channel")} · ${current.getString("category")}")
+    val url = current.optString("playback").takeIf { it.startsWith("https://") }
+    if (url != null) key(url) {
+        val player = remember { VideoView(context) }
+        DisposableEffect(player) { onDispose { player.stopPlayback() } }
+        AndroidView(factory = {
+            player.apply {
+                setMediaController(MediaController(context))
+                setOnPreparedListener { start() }
+                setOnErrorListener { _, _, _ -> error = "Video could not be played."; true }
+                setVideoURI(Uri.parse(url))
+            }
+        }, modifier = Modifier.fillMaxWidth().height(220.dp))
+    } else Text(if (current.optString("state") == "starting") "Waiting for video" else "Broadcast ended")
+    if (!current.optBoolean("mine")) TextButton(enabled = !busy, onClick = {
+        action("/follow", if (current.optBoolean("following")) "DELETE" else "PUT")
+    }) { Text(if (current.optBoolean("following")) "Unfollow" else "Follow") }
+    TextButton(onClick = {
+        val share = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(android.content.Intent.EXTRA_TEXT, session.liveWatchLink(id))
+        context.startActivity(android.content.Intent.createChooser(share, "Share broadcast"))
+    }) { Text("Share broadcast") }
+    TextButton(onClick = { reportId = ""; reportReason = "" }) { Text("Report broadcast") }
+    val replay = current.optString("replay")
+    val moderate = current.optBoolean("can_moderate")
+    if (moderate && current.optString("state") != "ended") TextButton(enabled = !busy, onClick = { action("/end", "POST") }) { Text("End broadcast") }
+    if (current.optBoolean("mine") && replay == "ready") TextButton(enabled = !busy, onClick = { action("/replay", "PUT") }) { Text("Publish replay") }
+    if (moderate && replay == "published") TextButton(enabled = !busy, onClick = { action("/replay?unpublish=true", "PUT") }) { Text("Unpublish replay") }
+    if (moderate && replay in listOf("ready", "published")) {
+        var confirmDelete by remember { mutableStateOf(false) }
+        TextButton(enabled = !busy, onClick = { confirmDelete = true }) { Text("Delete replay") }
+        if (confirmDelete) androidx.compose.material3.AlertDialog(onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete this replay?") },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; action("/replay", "DELETE") }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } })
+    }
+    reportId?.let { chatId ->
+        Field("Reason for report", reportReason) { reportReason = it.take(500) }
+        TextButton(enabled = !busy && reportReason.trim().length >= 3, onClick = {
+            val body = JSONObject().put("reason", reportReason)
+            if (chatId.isNotEmpty()) body.put("chat_id", chatId)
+            action("/report", "POST", body) { reportId = null; notice = "Report submitted." }
+        }) { Text("Submit report") }
+        TextButton(onClick = { reportId = null }) { Text("Cancel report") }
+    }
+    if (live) {
+        Text("Live chat")
+        for (index in 0 until chat.length()) {
+            val entry = chat.getJSONObject(index)
+            key(entry.getString("id")) {
+                Text("@${entry.getString("handle")}  ${entry.getString("text")}")
+                Row {
+                    TextButton(onClick = { reportId = entry.getString("id"); reportReason = "" }) { Text("Report") }
+                    if (moderate) {
+                        var expanded by remember { mutableStateOf(false) }
+                        Column {
+                            TextButton(onClick = { expanded = true }) { Text("Moderate") }
+                            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                listOf("remove" to "Remove message", "mute" to "Mute for 10 minutes", "ban" to "Ban",
+                                    "restore" to "Restore access").forEach { (choice, label) ->
+                                    DropdownMenuItem(text = { Text(label) }, onClick = {
+                                        expanded = false
+                                        action("/chat/${entry.getString("id")}/moderate", "POST", JSONObject().put("action", choice))
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Field("Message", message) { message = it.take(400) }
+        TextButton(enabled = !busy && message.isNotBlank(), onClick = {
+            action("/chat", "POST", JSONObject().put("text", message)) { message = "" }
+        }) { Text("Send") }
+    }
+}
+
+@Composable
+private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var title by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("gaming") }
+    var record by remember { mutableStateOf(false) }
+    var preparing by remember { mutableStateOf(false) }
+    var cameraReady by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var active by remember { mutableStateOf<String?>(null) }
+    var message by remember { mutableStateOf("") }
+    val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    val encoder = remember {
+        GenericStream(context, object : ConnectChecker {
+            override fun onConnectionStarted(url: String) { scope.launch { message = "Connecting to BleepLive…" } }
+            override fun onConnectionSuccess() { scope.launch { message = "Camera and microphone are broadcasting." } }
+            override fun onConnectionFailed(reason: String) { scope.launch { message = "Ingest disconnected. End the session to retry." } }
+            override fun onNewBitrate(bitrate: Long) = Unit
+            override fun onDisconnect() { scope.launch { message = "Camera disconnected." } }
+            override fun onAuthError() { scope.launch { message = "The media host rejected this stream." } }
+            override fun onAuthSuccess() = Unit
+        })
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        preparing = result.values.all { it } && result.isNotEmpty()
+        if (!preparing) message = "Camera and microphone permissions are required."
+    }
+    fun stopCamera() {
+        if (encoder.isStreaming) encoder.stopStream()
+        if (encoder.isOnPreview) encoder.stopPreview()
+        cameraReady = false
+        preparing = false
+    }
+    DisposableEffect(lifecycle, encoder) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) stopCamera()
+        }
+        lifecycle.lifecycle.addObserver(observer)
+        onDispose { lifecycle.lifecycle.removeObserver(observer); encoder.release() }
+    }
+    Text("Creator studio")
+    Text("Your live video and chat are public.")
+    Field("Title", title) { title = it.take(120) }
+    CategoryPicker(category) { category = it }
+    Row { Checkbox(checked = record, onCheckedChange = { record = it }, enabled = active == null); Text("Record a private replay") }
+    if (message.isNotEmpty()) Text(message)
+    if (!preparing && active == null) TextButton(onClick = {
+        val required = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        if (required.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) preparing = true
+        else permission.launch(required)
+    }) { Text("Preview camera and microphone") }
+    if (preparing) AndroidView(factory = {
+        SurfaceView(context).apply {
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) = Unit
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    if (encoder.isOnPreview || encoder.isStreaming) return
+                    try {
+                        check(encoder.prepareVideo(1280, 720, 2_000_000) && encoder.prepareAudio(48_000, true, 96_000))
+                        encoder.startPreview(holder.surface, width, height)
+                        cameraReady = true
+                    } catch (_: Exception) { message = "This device could not start the camera preview." }
+                }
+                override fun surfaceDestroyed(holder: SurfaceHolder) { stopCamera() }
+            })
+        }
+    }, modifier = Modifier.fillMaxWidth().height(220.dp))
+    if (active == null) {
+        TextButton(enabled = !busy && cameraReady && title.trim().length >= 3, onClick = {
+            busy = true
+            scope.launch {
+                try {
+                    val input = withContext(Dispatchers.IO) { session.live("/broadcasts", "POST", JSONObject()
+                        .put("title", title.trim()).put("category", category).put("source", "android").put("record", record)) }
+                    val id = input.getString("id")
+                    active = id
+                    try {
+                        val base = input.getString("rtmps")
+                        val endpoint = URI(base)
+                        require(endpoint.scheme == "rtmps" && cameraReady)
+                        val host = requireNotNull(endpoint.host)
+                        encoder.getStreamClient().addCertificates(arrayOf(liveIngestTrustManager(host)))
+                        encoder.startStream(base + "/" + input.getString("key"))
+                        onCreated(id)
+                    } catch (error: Exception) {
+                        withContext(Dispatchers.IO) { session.live("/broadcasts/$id/end", "POST") }
+                        active = null
+                        throw error
+                    }
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    message = "Could not start broadcasting."
+                } finally { busy = false }
+            }
+        }) { Text("Go live") }
+    } else TextButton(enabled = !busy, onClick = {
+        val id = active ?: return@TextButton
+        stopCamera()
+        busy = true
+        scope.launch {
+            try { withContext(Dispatchers.IO) { session.live("/broadcasts/$id/end", "POST") }; active = null }
+            catch (failure: Exception) { if (failure is CancellationException) throw failure; message = "Could not confirm the end. Retry when connected." }
+            finally { busy = false }
+        }
+    }) { Text("End stream") }
+}

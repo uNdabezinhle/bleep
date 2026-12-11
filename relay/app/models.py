@@ -144,6 +144,15 @@ class Account(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class PendingHandle(Base):
+    """A username held until the account enrolls its first mailbox."""
+
+    __tablename__ = "pending_handles"
+
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    handle: Mapped[str] = mapped_column(String(24), unique=True)
+
+
 class Device(Base):
     __tablename__ = "devices"
 
@@ -284,3 +293,67 @@ class DemandLog(Base):
     mailbox_id: Mapped[str] = mapped_column(String(64), index=True)
     kind: Mapped[str] = mapped_column(String(32))
     note: Mapped[str] = mapped_column(Text, default="")
+
+
+class LiveChannel(Base):
+    __tablename__ = "live_channels"
+
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    active_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    suspended: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class LiveBroadcast(Base):
+    __tablename__ = "live_broadcasts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    channel_id: Mapped[str] = mapped_column(ForeignKey("live_channels.account_id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(120))
+    category: Mapped[str] = mapped_column(String(24))
+    source: Mapped[str] = mapped_column(String(12))
+    state: Mapped[str] = mapped_column(String(20), index=True)
+    key_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    publisher_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    record: Mapped[bool] = mapped_column(Boolean)
+    replay: Mapped[str] = mapped_column(String(20), default="none", index=True)
+    recorded_bytes: Mapped[int] = mapped_column(default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class LiveFollow(Base):
+    __tablename__ = "live_follows"
+
+    channel_id: Mapped[str] = mapped_column(ForeignKey("live_channels.account_id", ondelete="CASCADE"), primary_key=True)
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+
+
+class LiveChat(Base):
+    __tablename__ = "live_chat"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    broadcast_id: Mapped[str] = mapped_column(ForeignKey("live_broadcasts.id", ondelete="CASCADE"), index=True)
+    sender: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))
+    text: Mapped[str] = mapped_column(String(400))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    removed: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class LiveRestriction(Base):
+    __tablename__ = "live_restrictions"
+
+    channel_id: Mapped[str] = mapped_column(ForeignKey("live_channels.account_id", ondelete="CASCADE"), primary_key=True)
+    account_id: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class LiveReport(Base):
+    __tablename__ = "live_reports"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    broadcast_id: Mapped[str] = mapped_column(ForeignKey("live_broadcasts.id", ondelete="CASCADE"), index=True)
+    reporter: Mapped[str] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))
+    chat_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False)

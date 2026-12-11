@@ -130,6 +130,13 @@ opened. The link does not contain a device key. When SMTP is not set,
 signup still works and the response says the address was not confirmed because
 reset mail is not configured.
 
+Signup accepts a `username` and reserves it until the first mailbox is
+enrolled. The relay then publishes it as the mailbox handle. Older clients
+that omit the field get a random Bleep handle. Existing accounts retain
+their current published or unpublished state. Users can change their handle
+or remove it from the directory. A removed handle also stops working for
+sign-in. Email sign-in remains available.
+
 `GET /v1/directory?q=` is a prefix of a published handle, at least 2 characters,
 authenticated with a mailbox token, 20 hits, rate-limited. `_` and `%` in the
 query are literal. Hits return the handle, the Ed25519 and X25519 identity
@@ -353,3 +360,18 @@ After account sign-in, a new device can request a five-minute link for its exist
 The approving device sends a signed, ChaCha20-Poly1305 encrypted transfer containing the identity seed, display name, and available mailbox prekeys. The key derives from ephemeral X25519 and HKDF-SHA256. The request ID, mailbox, recipient and sender keys, and nonce are authenticated using the UTF-8 string `BLEEP-LINK1:<id>:<mailbox>:<recipient-key>:<sender-key>:<nonce>`. The Ed25519 signature covers that string followed by a colon and the base64url ciphertext. The transfer consists of the sender key, nonce, ciphertext, and signature, encoded as unpadded base64url and joined with dots.
 
 The new device verifies the transfer against the relay-provided mailbox signing key and checks that the decrypted seed derives the same signing key and mailbox. Enrollment consumes the approved request and issues a separate device credential. The new device retrieves available shared history through the existing sealed history API. The pairing transfer does not contain Chamber data or device credentials.
+
+## BleepLive
+
+`/v1/live` provides public broadcast discovery, watch metadata, and a live
+chat WebSocket. Signed-in devices can follow channels, post or report chat
+messages, and report broadcasts. Allowlisted accounts with published handles
+can provision broadcasts. Creator and operator moderation checks are
+account-scoped. Media ingest and worker callbacks are authenticated
+separately from mailbox credentials.
+
+Live video, published replays, and broadcast chat are public content. The
+dedicated media host handles video and replay files. The relay only stores
+the control state, chat, follows, and reports for this feature.
+
+See [BleepLive media host](../deploy/live/README.md) for the pilot deployment.

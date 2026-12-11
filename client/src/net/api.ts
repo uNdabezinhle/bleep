@@ -36,6 +36,13 @@ async function req(path: string, init: RequestInit = {}) {
 }
 
 export const api = {
+  live: (token: string | undefined, path: string, method = "GET", body?: unknown) =>
+    req("/v1/live" + path, { headers: headers(token), method, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" }),
+  liveChatUrl: (id: string) => {
+    const url = new URL(base() + "/v1/live/broadcasts/" + encodeURIComponent(id) + "/chat", location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    return url.href;
+  },
   marketplace: (token: string, path = "", method = "GET", body?: unknown) =>
     req("/v1/marketplace/listings" + path, { headers: headers(token), method, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" }),
   community: (token: string, path = "", method = "GET", body?: unknown) =>
@@ -95,8 +102,8 @@ export const api = {
     req("/v1/bleep-numbers/me", { method: "PUT", headers: headers(token), body: JSON.stringify({ enabled }) }) as Promise<{ number: string | null; enabled: boolean }>,
   resolveBleepNumber: (token: string, number: string) =>
     req("/v1/bleep-numbers/resolve", { method: "POST", headers: headers(token), body: JSON.stringify({ number }) }),
-  createLogin: (email: string, password: string) =>
-    req("/v1/accounts", { method: "POST", headers: headers(), body: JSON.stringify({ email, password }) }),
+  createLogin: (email: string, password: string, username?: string) =>
+    req("/v1/accounts", { method: "POST", headers: headers(), body: JSON.stringify({ email, password, username }) }),
   loginAccount: (email: string, password: string) =>
     req("/v1/accounts/login", { method: "POST", headers: headers(), body: JSON.stringify({ email, password }) }),
   changePassword: (accountToken: string, current_password: string, new_password: string) =>

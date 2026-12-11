@@ -185,9 +185,9 @@ export class Runtime {
     this.bump();
   }
 
-  async signUp(email: string, password: string, displayName: string, pin: string, seed: Uint8Array): Promise<string> {
+  async signUp(email: string, password: string, displayName: string, pin: string, seed: Uint8Array, username?: string): Promise<string> {
     const id = identityFromSeed(displayName.trim() || "me", seed);
-    const account = (await api.createLogin(email, password)) as {
+    const account = (await api.createLogin(email, password, username)) as {
       account_token: string;
       email_confirmed: boolean;
       detail: string;

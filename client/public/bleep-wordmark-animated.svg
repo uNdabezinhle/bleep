@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 169 68" role="img" aria-labelledby="title">
+  <title id="title">Bleep</title>
+  <style>
+    svg { color: #101827; --pulse: #2665af; }
+    @media (prefers-color-scheme: dark) {
+      svg { color: #f1f5ff; --pulse: #77baff; }
+    }
+    .pulse, .letters { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+    .pulse { stroke: var(--pulse); stroke-width: 4; }
+    .letters { stroke: currentColor; stroke-width: 6; }
+    @media (prefers-reduced-motion: no-preference) {
+      .pulse {
+        stroke-dasharray: 1;
+        animation: draw 620ms 120ms ease-out backwards;
+      }
+      .letters path { animation: reveal 260ms var(--delay) ease-out backwards; }
+    }
+    @keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+    @keyframes reveal { from { opacity: 0; transform: translateY(4px); } }
+  </style>
+  <g transform="translate(-6 0)">
+    <path fill="currentColor" d="M14 33V18a8 8 0 0 1 8-8h13a12 12 0 0 1 8.7 20.3A12 12 0 0 1 39 54H24a10 10 0 0 1-10-10v-6h6v6a4 4 0 0 0 4 4h15a6 6 0 0 0 0-12h-2l2-6 1-2a6 6 0 0 0-5-12H20v17z"/>
+    <path class="pulse" pathLength="1" d="M17 32h8l3 5 4-13 5 17 3-9h3"/>
+  </g>
+  <g class="letters">
+    <path style="--delay: 540ms" d="M55 13v38"/>
+    <path style="--delay: 670ms" d="M68 39h22c0-8-4-13-10-13-7 0-12 5-12 13s5 12 12 12c4 0 7-1 9-3"/>
+    <path style="--delay: 800ms" d="M100 39h22c0-8-4-13-10-13-7 0-12 5-12 13s5 12 12 12c4 0 7-1 9-3"/>
+    <path style="--delay: 930ms" d="M134 63V27m0 12c0-8 5-13 12-13s12 5 12 13-5 12-12 12-12-5-12-12z"/>
+  </g>
+</svg>

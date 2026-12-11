@@ -46,6 +46,13 @@ class Relay(var base: String = "http://10.0.2.2:8090") {
         }
     }
 
+    fun liveWatchLink(id: String): String = base.trimEnd('/') + "/live/" + id
+
+    fun liveChat(id: String, listener: okhttp3.WebSocketListener): okhttp3.WebSocket {
+        require(Regex("[a-f0-9]{32}").matches(id))
+        return http.newWebSocket(Request.Builder().url(base.trimEnd('/') + "/v1/live/broadcasts/" + id + "/chat").build(), listener)
+    }
+
     fun health(): JSONObject = req("GET", "/v1/health")
     fun turn(token: String): JSONObject = req("GET", "/v1/turn", token = token)
     fun challenge(): JSONObject = req("GET", "/v1/auth/challenge")

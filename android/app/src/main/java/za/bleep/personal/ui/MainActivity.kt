@@ -288,6 +288,7 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
     var password by remember { mutableStateOf("") }
     var again by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var resetToken by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("http://10.0.2.2:8090") }
@@ -359,6 +360,8 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
         Field(if (mode == "reset") "New password" else "Password", password, password = true) { password = it }
         if (mode == "create") {
             Field("Password again", again, password = true) { again = it }
+            Field("Username", username) { username = it.lowercase() }
+            Text("Your username is published as your Bleep handle.", color = Mute)
             Field("Display name", name) { name = it }
         }
         if (mode != "reset") Field("Bleep lock PIN", pin, password = true) { pin = it }
@@ -381,6 +384,10 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
                 if (password.length < 8) { err = "Password should be 8 characters or more."; return@AmberButton }
                 if (password != again) { err = "Passwords do not match."; return@AmberButton }
                 if (pin.length < 4) { err = "PIN should be 4 characters or more."; return@AmberButton }
+                if (!Regex("[a-z][a-z0-9_]{2,23}").matches(username)) {
+                    err = "Use 3 to 24 letters, digits, or underscores, starting with a letter."
+                    return@AmberButton
+                }
                 if (name.isBlank()) { err = "Add a display name."; return@AmberButton }
                 if (email.isBlank()) { err = "Enter an email."; return@AmberButton }
             }
@@ -393,7 +400,7 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
                         when (mode) {
                             "reset" -> { session.completeReset(resetToken, password); null }
                             "signin" -> session.signIn(email, password)
-                            else -> { session.signUp(email, password, name, Crypto.freshRecoverySeed()); null }
+                            else -> { session.signUp(email, password, name, Crypto.freshRecoverySeed(), username); null }
                         }
                     }
                     if (link != null) {
@@ -693,6 +700,7 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
                 "calls" -> "Calls"
                 "calendar" -> "BleepCalendar"
                 "marketplace" -> "BleepMarketplace"
+                "live" -> "BleepLive"
                 "games" -> "BleepGames"
                 "tools" -> "More"
                 "me" -> "You"
@@ -711,7 +719,7 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
                     "calendar" -> TextButton(onClick = { tab = "calls" }) { Text("Back to calls", color = Amber) }
                     "me" -> TextButton(onClick = { tab = "tools" }) { Text("More", color = Amber) }
                     "tools", "games" -> TextButton(onClick = { tab = "me" }) { Text("Back to You", color = Amber) }
-                    "marketplace" -> TextButton(onClick = { tab = "me" }) { Text("Back to You", color = Amber) }
+                    "marketplace", "live" -> TextButton(onClick = { tab = "me" }) { Text("Back to You", color = Amber) }
                     "report" -> TextButton(onClick = { tab = "me" }) { Text("Back to You", color = Amber) }
                 }
                 TextButton(onClick = onLock) { Text("Lock", color = Mute) }
@@ -741,10 +749,11 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
                 jumpTo = message.id; peer = contact; tab = "chats"
             }
             tab == "marketplace" -> MarketplacePane(session)
+            tab == "live" -> BleepLivePane(session)
             tab == "games" -> BleepGamesPane()
             tab == "tools" -> Column(Modifier.padding(16.dp)) {
                 Text("Bleep tools", color = TextC, fontSize = 22.sp)
-                listOf("calendar" to "BleepCalendar", "marketplace" to "BleepMarketplace", "games" to "BleepGames", "report" to "Guardian")
+                listOf("calendar" to "BleepCalendar", "marketplace" to "BleepMarketplace", "live" to "BleepLive", "games" to "BleepGames", "report" to "Guardian")
                     .forEach { (destination, label) -> TextButton(onClick = { tab = destination }) { Text(label, color = Amber) } }
             }
             tab == "communities" -> CommunitiesPane(session)
@@ -777,7 +786,7 @@ fun AppPane(session: Session, tick: Int, bump: () -> Unit, onLock: () -> Unit, o
                 Triple("calls", "Calls", "M6 4h4l1 5-2 2 4 4 2-2 5 1v4c0 1-1 2-2 2C10 20 4 14 4 6c0-1 1-2 2-2z"),
                 Triple("me", "You", "M12 12a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 19c1-4 11-4 12 0"),
             ).forEach { (id, label, path) ->
-                val active = id == tab || id == "chats" && tab == "requests" || id == "me" && tab in setOf("report", "marketplace", "tools", "games") || id == "calls" && tab == "calendar"
+                val active = id == tab || id == "chats" && tab == "requests" || id == "me" && tab in setOf("report", "marketplace", "live", "tools", "games") || id == "calls" && tab == "calendar"
                 val pill by animateColorAsState(
                     if (active) Color(0xFF263F61) else Color.Transparent, tween(150), label = "Navigation highlight",
                 )

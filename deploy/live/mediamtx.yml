@@ -1,0 +1,25 @@
+logLevel: warn
+readTimeout: 10s
+writeTimeout: 10s
+authMethod: http
+authHTTPAddress: http://worker:8080/authorize
+authHTTPExclude:
+  - action: api
+api: true
+apiAddress: :9997
+hls: false
+srt: false
+rtmp: true
+rtmpEncryption: strict
+rtmpsAddress: :1936
+rtmpServerKey: /tls/privkey.pem
+rtmpServerCert: /tls/fullchain.pem
+rtsp: true
+rtspTransports: [tcp]
+webrtc: true
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+webrtcIPsFromInterfaces: false
+paths:
+  '~^ingest/[a-f0-9]{32}$':
+    overridePublisher: false

@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from app.db import Base, engine
 from app.main import app
+from app.rate import _hits
 from tests.helpers import b64e, register_body
 
 HDR = {"X-Bleep-Region": "ZA-JHB"}
@@ -21,6 +22,7 @@ def reset_db() -> None:
 
 def client() -> TestClient:
     reset_db()
+    _hits.clear()
     return TestClient(app)
 
 
@@ -554,3 +556,37 @@ def test_restore_otp_is_attempt_bound_and_consumed_only_on_enrollment(monkeypatc
         restored = sign_in_device(c, recovery_proof, reg, "restored from backup")
         assert restored["mailbox_id"] == reg["mailbox_id"]
         assert restored["device_id"] not in (existing["device_id"], linked["device_id"])
+
+
+def test_signup_username_is_published_on_enrollment_and_removable():
+    with client() as c:
+        password = "password1"
+        route = "/v1/accounts"
+        requested = {"email": "chosen@example.com", "password": password, "username": "@Chosen_Name"}
+        created = c.post(route, json=requested, headers=HDR)
+        assert created.status_code == 201, created.text
+        taken = c.post(route, json={**requested, "email": "duplicate@example.com"}, headers=HDR)
+        assert taken.status_code == 409
+        login = c.post(route + "/login", json={"email": "@chosen_name", "password": password}, headers=HDR)
+        assert login.json()["setup_pending"]
+
+        def enroll_account(token, name):
+            body = register_body()
+            kp = body.pop("_kp")
+            box = c.post("/v1/mailboxes", json=body, headers=HDR)
+            assert box.status_code == 201, box.text
+            return sign_in_device(c, token, {**body, **box.json(), "_kp": kp}, name)
+
+        legacy = c.post(route, json={"email": "legacy@example.com", "password": password}, headers=HDR).json()
+        other = enroll_account(legacy["account_token"], "older client")
+        assert other["handle"].startswith("bleep_")
+        directory_headers = auth(other["token"])
+        assert c.get("/v1/directory?q=chosen", headers=directory_headers).json() == []
+        assert c.put("/v1/handles", json={"handle": "chosen_name"}, headers=auth(other["token"])).status_code == 409
+        device = enroll_account(login.json()["account_token"], "chosen name")
+        assert device["handle"] == "chosen_name"
+        directory = c.get("/v1/directory?q=chosen", headers=directory_headers).json()
+        assert [row["handle"] for row in directory] == ["chosen_name"]
+        assert all("email" not in row for row in directory)
+        assert c.delete("/v1/handles", headers=auth(device["token"])).status_code == 200
+        assert c.get("/v1/directory?q=chosen", headers=directory_headers).json() == []

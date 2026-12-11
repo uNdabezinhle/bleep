@@ -18,7 +18,7 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy import delete, select, update
+from sqlalchemy import and_, delete, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
@@ -28,7 +28,7 @@ from .b64 import b64d, b64e
 from .config import settings
 from .crypto import auth_message, verify_ed25519
 from .db import get_session
-from .models import Account, ConfirmToken, Device, DeviceLink, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, ResetToken, RestoreChallenge, VaultBackup
+from .models import Account, ConfirmToken, Device, DeviceLink, Envelope, HistoryBlob, HistoryExtra, HistoryFile, Mailbox, OneTimePrekey, PendingHandle, ResetToken, RestoreChallenge, VaultBackup
 from .rate import check
 from .util import HANDLE_RE, client_ip, hour_band, identity_fields, new_id, require_region, utcnow, valid_mailbox_id
 
@@ -46,6 +46,22 @@ ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 class AccountIn(BaseModel):
     email: str
     password: str = Field(min_length=8, max_length=200)
+
+
+class SignupIn(AccountIn):
+    username: str | None = Field(default=None, max_length=64)
+
+
+async def lock_handle_claim(session: AsyncSession, handle: str) -> None:
+    if session.bind.dialect.name == "postgresql":
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:handle))"), {"handle": "bleep-handle:" + handle})
+    else:
+        # Promote the SQLite transaction to a writer before checking both tables.
+        await session.execute(text("UPDATE accounts SET id = id WHERE 1 = 0"))
+
+
+async def handle_reserved(session: AsyncSession, handle: str) -> bool:
+    return await session.scalar(select(PendingHandle.account_id).where(PendingHandle.handle == handle)) is not None
 
 
 class FreshStartIn(BaseModel):
@@ -211,13 +227,19 @@ def _send_reset(email: str, token: str) -> None:
 
 @router.post("/v1/accounts", status_code=201)
 async def create_account(
-    body: AccountIn,
+    body: SignupIn,
     request: Request,
     session: AsyncSession = Depends(get_session),
     _region: str = Depends(require_region),
 ):
     check(f"acct:{client_ip(request)}", 20, window=3600)
     email = _email(body.email)
+    handle = body.username.strip().lower().removeprefix("@") if body.username is not None else f"bleep_{secrets.token_hex(6)}"
+    if not HANDLE_RE.fullmatch(handle):
+        raise HTTPException(status_code=400, detail="Use 3 to 24 characters, starting with a letter. Use letters, digits, or underscores.")
+    await lock_handle_claim(session, handle)
+    if await handle_reserved(session, handle) or await session.scalar(select(Mailbox.id).where(Mailbox.handle == handle)):
+        raise HTTPException(status_code=409, detail="username taken")
     taken = await session.scalar(select(Account).where(Account.email == email))
     if taken:
         raise HTTPException(status_code=409, detail="email taken")
@@ -230,6 +252,8 @@ async def create_account(
         created_at=utcnow(),
     )
     session.add(row)
+    await session.flush()
+    session.add(PendingHandle(account_id=row.id, handle=handle))
     mail = "unconfigured"
     detail = CONFIRM_OFF
     if not confirmed:
@@ -274,8 +298,9 @@ async def login_account(
     if HANDLE_RE.fullmatch(handle):
         row = await session.scalar(
             select(Account)
-            .join(Mailbox, Mailbox.account_id == Account.id)
-            .where(Mailbox.handle == handle, Mailbox.unlink_dead.is_(False))
+            .outerjoin(Mailbox, and_(Mailbox.account_id == Account.id, Mailbox.unlink_dead.is_(False)))
+            .outerjoin(PendingHandle, PendingHandle.account_id == Account.id)
+            .where(or_(Mailbox.handle == handle, PendingHandle.handle == handle))
         )
     else:
         row = await session.scalar(select(Account).where(Account.email == _email(identifier)))
@@ -639,6 +664,10 @@ async def add_device(
             await session.execute(delete(model).where(model.account_id == account_id))
         await session.flush()
         box.handle = handle
+    pending_handle = await session.get(PendingHandle, account_id)
+    if pending_handle is not None:
+        box.handle = pending_handle.handle
+        await session.delete(pending_handle)
     box.account_id = account_id
     credential = secrets.token_urlsafe(32)
     dev = Device(

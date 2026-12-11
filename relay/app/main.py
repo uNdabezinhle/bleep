@@ -21,9 +21,10 @@ from .b64 import b64d, b64e
 from .config import settings
 from .crypto import auth_message, registration_message, verify_ed25519
 from .db import Base, SessionLocal, engine, get_session
-from .accounts import guard_device, router as account_router
+from .accounts import guard_device, handle_reserved, lock_handle_claim, router as account_router
 from .channels import router as channel_router
 from .communities import router as community_router
+from .live import router as live_router
 from .marketplace import router as marketplace_router
 from .numbers import router as number_router
 from . import push
@@ -118,6 +119,7 @@ app.include_router(account_router)
 app.include_router(channel_router)
 app.include_router(community_router)
 app.include_router(marketplace_router)
+app.include_router(live_router)
 app.include_router(number_router)
 app.include_router(push.router)
 
@@ -569,6 +571,9 @@ async def publish_handle(
     handle = body.handle.strip().lower()
     if not HANDLE_RE.match(handle):
         raise HTTPException(status_code=400, detail="handle shape")
+    await lock_handle_claim(session, handle)
+    if await handle_reserved(session, handle):
+        raise HTTPException(status_code=409, detail="handle taken")
     taken = await session.scalar(select(Mailbox).where(Mailbox.handle == handle))
     if taken and taken.id != principal.mailbox_id:
         raise HTTPException(status_code=409, detail="handle taken")

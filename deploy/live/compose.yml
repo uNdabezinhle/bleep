@@ -1,0 +1,33 @@
+services:
+  ingest:
+    image: bluenviron/mediamtx:1.15.6
+    restart: unless-stopped
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+      - ${LIVE_TLS_DIR:?set LIVE_TLS_DIR}:/tls:ro
+    environment:
+      MTX_WEBRTCADDITIONALHOSTS: ${LIVE_HOST:?set LIVE_HOST}
+    ports:
+      - "1936:1936/tcp"
+      - "8189:8189/udp"
+  worker:
+    build: .
+    restart: unless-stopped
+    depends_on: [ingest]
+    environment:
+      BLEEP_RELAY: ${BLEEP_RELAY:?set BLEEP_RELAY}
+      BLEEP_LIVE_WORKER_SECRET: ${BLEEP_LIVE_WORKER_SECRET:?set BLEEP_LIVE_WORKER_SECRET}
+    volumes:
+      - media:/media
+  edge:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on: [worker]
+    ports:
+      - "443:443/tcp"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${LIVE_TLS_DIR:?set LIVE_TLS_DIR}:/tls:ro
+      - media:/media:ro
+volumes:
+  media:

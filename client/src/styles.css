@@ -31,6 +31,7 @@ button { cursor: pointer; }
 a { color: var(--accent); }
 .hidden { display: none !important; }
 .wordmark { font-weight: 700; letter-spacing: -0.03em; font-size: 20px; color: var(--text); text-decoration: none; }
+.bleep-wordmark-animated { display: block; color-scheme: dark; max-width: 100%; height: auto; }
 .grow { flex: 1; min-width: 0; }
 .chip { color: var(--accent); font-size: 13px; margin-bottom: 10px; }
 .note { color: var(--muted); font-size: 14px; line-height: 1.5; }
@@ -410,3 +411,24 @@ input:focus, textarea:focus { border-color: var(--accent); }
   .site-nav a { padding: 12px; }
   .points { grid-template-columns: 1fr; }
 }
+
+.bleep-live { max-width: 1280px; margin-inline: auto; padding: clamp(14px, 3vw, 32px); }
+.live-header, .live-tabs, .live-filters { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.live-header h1 { flex: 1; font-size: clamp(2rem, 6vw, 3rem); margin: .4em 0; }
+.live-header svg { width: 38px; height: 38px; }
+.live-tabs { margin-block: 12px; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+.live-tabs button[aria-pressed="true"] { border-color: var(--accent); }
+.live-filters label, .live-form label, .live-panel > label { display: grid; gap: 6px; }
+.live-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); margin-block: 16px; }
+.live-tile { display: grid; text-align: left; justify-items: start; gap: 10px; background: var(--sunken); border: 1px solid var(--line); border-radius: 14px; padding: 20px; color: inherit; }
+.live-tile-state { font-size: .75rem; text-transform: uppercase; color: var(--accent); }
+.live-watch { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 16px; align-items: start; margin-block: 12px; }
+.live-panel { min-width: 0; border: 1px solid var(--line); background: var(--sunken); border-radius: 14px; padding: 16px; margin-block: 8px; }
+.live-panel video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #050912; border-radius: 10px; object-fit: contain; }
+.live-form { display: grid; gap: 10px; max-width: 36rem; }
+.live-form label.live-check { display: flex; align-items: center; }
+.live-form input[type="checkbox"] { width: auto; }
+.live-chat { list-style: none; margin: 0 0 12px; padding: 0; max-height: 55vh; overflow: auto; }
+.live-chat li { padding-block: 6px; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.live-chat li button { padding: 2px 8px; }
+@media (max-width: 720px) { .live-watch { grid-template-columns: minmax(0, 1fr); } }

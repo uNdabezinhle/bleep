@@ -98,6 +98,13 @@ class Session(private val relay: Relay) {
     fun community(path: String = "", method: String = "GET", body: JSONObject? = null): JSONObject =
         relay.req(method, "/v1/communities$path", body, token)
 
+    fun live(path: String, method: String = "GET", body: JSONObject? = null): JSONObject =
+        relay.req(method, "/v1/live" + path, body, token)
+
+    fun liveWatchLink(id: String) = relay.liveWatchLink(id)
+
+    fun liveChat(id: String, listener: okhttp3.WebSocketListener) = relay.liveChat(id, listener)
+
     fun marketplace(path: String = "", method: String = "GET", body: JSONObject? = null): JSONObject =
         relay.req(method, "/v1/marketplace/listings$path", body, token)
 
@@ -188,13 +195,13 @@ class Session(private val relay: Relay) {
         registerMailbox()
     }
 
-    fun signUp(email: String, password: String, displayName: String, seed: ByteArray): String {
+    fun signUp(email: String, password: String, displayName: String, seed: ByteArray, username: String? = null): String {
         id = Crypto.identityFromSeed(displayName.ifBlank { "me" }, seed)
         recoverySeed = Bytes.b64e(seed)
         accountEmail = email.trim().lowercase()
         historyGeneration = 0
         freshPrekeys()
-        val account = relay.createLogin(JSONObject(AccountRequests.signup(email, password)))
+        val account = relay.createLogin(JSONObject(AccountRequests.signup(email, password)).apply { if (username != null) put("username", username) })
         lastDetail = account.optString("detail")
         if (!account.optBoolean("email_confirmed", true)) return lastDetail
         registerMailbox()

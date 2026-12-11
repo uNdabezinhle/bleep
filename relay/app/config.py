@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     bleep_communities_enabled: bool = False
     bleep_restore_otp_enabled: bool = False
     bleep_recovery_key_enabled: bool = False
+    bleep_live_enabled: bool = False
+    bleep_live_creators: str = ""
+    bleep_live_moderators: str = ""
+    bleep_live_worker_secret: str = ""
+    bleep_live_origin: str = ""
+    bleep_live_rtmps: str = ""
+    bleep_live_capacity: int = 3
     bleep_marketplace_enabled: bool = False
     bleep_vapid_public: str = ""
     bleep_vapid_private: str = ""

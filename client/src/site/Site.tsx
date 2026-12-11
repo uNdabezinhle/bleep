@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { api } from "../net/api";
+import { useEffect, useState } from "react";
 import { BleepLogo } from "../ui/BleepLogo";
 import { CONTACT_EMAIL } from "./contact";
 import { onSiteClick } from "./router";
@@ -14,6 +15,12 @@ const LINKS = [
 
 export function Site({ path }: { path: string }) {
   const [open, setOpen] = useState(false);
+  const [live, setLive] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void api.live(undefined, "/status").then((status) => { if (active) setLive(status.enabled); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
   const close = () => setOpen(false);
   return (
     <div className="site">
@@ -28,6 +35,7 @@ export function Site({ path }: { path: string }) {
               {label}
             </a>
           ))}
+          {live && <a href="/live" onClick={(e) => { onSiteClick(e); close(); }}>BleepLive</a>}
           <a className="accent-link" href="/app" onClick={(e) => { onSiteClick(e); close(); }}>Open Bleep</a>
         </nav>
       </header>

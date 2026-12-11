@@ -7,6 +7,7 @@ import "./styles.css";
 
 function Root() {
   const path = useRoute();
+  if (path === "/live" || /^\/live\/[a-f0-9]{32}$/.test(path)) return <App path={path} />;
   if (path === "/app" || path === "/register" || path === "/signin") return <App path={path} />;
   return <Site path={path} />;
 }
