@@ -12,15 +12,19 @@ type Ingest = { id: string; key: string; rtmps: string; whip: string; whip_token
 type Chat = { id: string; handle: string; text: string };
 type Report = { id: string; broadcast_id: string; chat_id: string | null; reason: string };
 const categories = ["gaming", "music", "sports", "talk", "creative", "other"];
+const cameraVideo = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
 
-function Player({ url, title }: { url: string; title: string }) {
+function Player({ url, title, live }: { url: string; title: string; live: boolean }) {
   const video = useRef<HTMLVideoElement>(null);
   const [error, setError] = useState(false);
+  const [waiting, setWaiting] = useState(true);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const element = video.current!;
     let disposed = false;
     let cleanup: (() => void) | undefined;
     setError(false);
+    setWaiting(true);
     if (url.endsWith(".m3u8") && !element.canPlayType("application/vnd.apple.mpegurl")) {
       void import("hls.js").then(({ default: Hls }) => {
         if (disposed) return;
@@ -30,12 +34,44 @@ function Player({ url, title }: { url: string; title: string }) {
         hls.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) setError(true); });
         hls.loadSource(url);
         hls.attachMedia(element);
-      }).catch(() => setError(true));
+      }).catch(() => { if (!disposed) setError(true); });
     } else element.src = url;
     return () => { disposed = true; cleanup?.(); element.removeAttribute("src"); element.load(); };
-  }, [url]);
-  return <><video ref={video} aria-label={title} controls autoPlay muted playsInline onError={() => setError(true)} />
-    {error && <p role="status">Playback is unavailable. Reload the stream to retry.</p>}</>;
+  }, [url, attempt]);
+  return <>
+    <div className="live-stage">
+      <video ref={video} aria-label={title} controls autoPlay={live} muted={live} playsInline
+        onCanPlay={() => setWaiting(false)} onPlaying={() => setWaiting(false)}
+        onWaiting={() => setWaiting(true)} onError={() => setError(true)} />
+      {waiting && !error && <span className="live-stage-status" role="status">Buffering video…</span>}
+    </div>
+    {error && <div className="live-actions">
+      <p role="status">Playback is unavailable.</p>
+      <button className="ghost" onClick={() => setAttempt((value) => value + 1)}>Retry playback</button>
+    </div>}
+  </>;
+}
+
+function waitForCameraConnection(peer: RTCPeerConnection, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const finish = (error?: Error) => {
+      window.clearTimeout(timer);
+      peer.removeEventListener("connectionstatechange", check);
+      signal.removeEventListener("abort", abort);
+      if (error) reject(error);
+      else resolve();
+    };
+    const abort = () => finish(new DOMException("Broadcast cancelled.", "AbortError"));
+    const check = () => {
+      if (peer.connectionState === "connected") finish();
+      if (["failed", "closed"].includes(peer.connectionState)) finish(new Error("The camera could not connect to BleepLive."));
+    };
+    const timer = window.setTimeout(() => finish(new Error("BleepLive did not receive a camera connection. Check that your network can reach the broadcast server, then try again.")), 15000);
+    peer.addEventListener("connectionstatechange", check);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    else check();
+  });
 }
 
 async function publishCamera(ingest: Ingest, stream: MediaStream, peer: RTCPeerConnection, signal: AbortSignal) {
@@ -58,9 +94,10 @@ async function publishCamera(ingest: Ingest, stream: MediaStream, peer: RTCPeerC
     body: peer.localDescription?.sdp });
   if (!result.ok) throw new Error("The media host could not start the broadcast.");
   await peer.setRemoteDescription({ type: "answer", sdp: await result.text() });
+  await waitForCameraConnection(peer, signal);
 }
 
-function Studio({ token, onCreated }: { token: string; onCreated: (id: string) => void }) {
+function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: string) => void; onEnded: () => void }) {
   const [source, setSource] = useState<"browser" | "obs">("browser");
   const [record, setRecord] = useState(false);
   const [title, setTitle] = useState("");
@@ -69,6 +106,11 @@ function Studio({ token, onCreated }: { token: string; onCreated: (id: string) =
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [mic, setMic] = useState(true);
+  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
+  const [cameraId, setCameraId] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [copyNotice, setCopyNotice] = useState("");
   const preview = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const peer = useRef<RTCPeerConnection | null>(null);
@@ -92,12 +134,70 @@ function Studio({ token, onCreated }: { token: string; onCreated: (id: string) =
     setError(""); setBusy(true);
     try {
       if (!navigator.mediaDevices) throw new Error("Camera access requires a secure connection.");
-      const camera = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: true });
+      const camera = await navigator.mediaDevices.getUserMedia({ video: cameraVideo, audio: true });
       if (!mounted.current) { camera.getTracks().forEach((track) => track.stop()); return; }
       stream.current = camera;
+      setMic(true);
       setReady(true);
-    } catch (reason) { setError((reason as Error).message); }
+      setCameraId(camera.getVideoTracks()[0]?.getSettings().deviceId ?? "");
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+      if (mounted.current && stream.current === camera) {
+        setCameras(devices.filter((device) => device.kind === "videoinput" && device.deviceId));
+      }
+    } catch (reason) {
+      if (!mounted.current) return;
+      const failure = reason as Error;
+      setError(failure.name === "NotAllowedError" ? "Allow camera and microphone access in your browser, then try again."
+        : failure.name === "NotFoundError" ? "Connect a camera and microphone, then try again." : failure.message);
+    }
     finally { setBusy(false); }
+  }
+  async function switchCamera(id: string) {
+    const current = stream.current;
+    const previous = current?.getVideoTracks()[0];
+    if (!current || !previous || id === cameraId) return;
+    const sender = peer.current?.getSenders().find((item) => item.track === previous);
+    setBusy(true);
+    setError("");
+    const replace = async (deviceId: string) => {
+      const capture = await navigator.mediaDevices.getUserMedia({
+        video: { ...cameraVideo, ...(deviceId && { deviceId: { exact: deviceId } }) }, audio: false,
+      });
+      const [track] = capture.getVideoTracks();
+      try {
+        if (!track || stream.current !== current) return;
+        await sender?.replaceTrack(track);
+        if (stream.current !== current) return;
+        current.removeTrack(previous);
+        current.addTrack(track);
+        previous.stop();
+        setCameraId(track.getSettings().deviceId ?? deviceId);
+      } finally {
+        if (!track || !current.getTracks().includes(track)) capture.getTracks().forEach((item) => item.stop());
+      }
+    };
+    try {
+      try {
+        await replace(id);
+      } catch (failure) {
+        if ((failure as Error).name !== "NotReadableError" || stream.current !== current) throw failure;
+        // Some phones allow only one camera to be open at a time.
+        previous.stop();
+        await replace(id);
+      }
+    } catch {
+      if (stream.current !== current) return;
+      if (previous.readyState === "ended") {
+        try { await replace(cameraId); }
+        catch {
+          if (stream.current === current) setError("The camera is unavailable. Select a camera to retry.");
+          return;
+        }
+      }
+      if (stream.current === current) setError("Could not switch cameras.");
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
   }
   async function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -110,36 +210,67 @@ function Studio({ token, onCreated }: { token: string; onCreated: (id: string) =
         if (!stream.current) throw new Error("Preview your camera first.");
         const connection = new RTCPeerConnection({ iceServers: iceServers() });
         peer.current = connection;
-        pending.current = new AbortController();
-        await publishCamera(session, stream.current, connection, pending.current.signal);
+        const controller = new AbortController();
+        pending.current = controller;
+        const timeout = window.setTimeout(() => controller.abort(), 25000);
+        try {
+          await publishCamera(session, stream.current, connection, controller.signal);
+        } catch (failure) {
+          if (controller.signal.aborted && mounted.current) throw new Error("The media server did not respond in time. Try again.");
+          throw failure;
+        } finally {
+          window.clearTimeout(timeout);
+        }
+      }
+      if (!mounted.current) {
+        await api.live(token, "/broadcasts/" + session.id + "/end", "POST");
+        return;
       }
       setInput(session);
       onCreated(session.id);
     } catch (reason) {
-      stopCamera();
-      setReady(false);
-      if (session) void api.live(token, "/broadcasts/" + session.id + "/end", "POST").catch(() => {});
-      setError((reason as Error).message);
+      peer.current?.close();
+      peer.current = null;
+      if (session) {
+        const failed = session;
+        await api.live(token, "/broadcasts/" + failed.id + "/end", "POST").catch(() => {});
+      }
+      if (mounted.current) setError((reason as Error).message);
     } finally { setBusy(false); }
   }
   async function end() {
     if (!input) return;
     stopCamera();
     setReady(false); setBusy(true);
-    try { await api.live(token, "/broadcasts/" + input.id + "/end", "POST"); setInput(undefined); }
+    try {
+      await api.live(token, "/broadcasts/" + input.id + "/end", "POST");
+      setInput(undefined); setShowKey(false); setCopyNotice("");
+      onEnded();
+    }
     catch (reason) { setError((reason as Error).message); }
     finally { setBusy(false); }
   }
-  return <section className="live-panel">
+  async function copy(value: string, label: string) {
+    try { await navigator.clipboard.writeText(value); setCopyNotice(label + " copied."); }
+    catch { setError("Could not copy " + label.toLowerCase() + "."); }
+  }
+  return <section className="live-panel live-studio">
     <h2>Creator studio</h2>
     {error && <p role="alert" className="warn">{error}</p>}
     {input ? <>
-      <p role="status">Broadcast started. It appears in Live when video is ready.</p>
+      <p role="status">{source === "obs" ? "Paste these settings into OBS, then select Start Streaming there." : "Camera connected. Your watch page will show video as soon as playback is ready."}</p>
       {source === "obs" && <>
         <label>OBS server <input readOnly value={input.rtmps} /></label>
-        <label>Stream key <input readOnly type="password" value={input.key} /></label>
-        <button className="ghost" onClick={() => void navigator.clipboard.writeText(input.key).catch(() => setError("Could not copy the key."))}>Copy key</button>
-        <button className="ghost" onClick={() => void api.live(token, "/broadcasts/" + input.id + "/rotate", "POST").then(setInput).catch((reason) => setError(reason.message))}>Rotate key</button>
+        <label>Stream key <input readOnly type={showKey ? "text" : "password"} value={input.key} /></label>
+        <div className="live-actions">
+          <button className="ghost" onClick={() => void copy(input.rtmps, "Server address")}>Copy server</button>
+          <button className="ghost" onClick={() => void copy(input.key, "Stream key")}>Copy key</button>
+          <button className="ghost" aria-pressed={showKey} onClick={() => setShowKey(!showKey)}>{showKey ? "Hide key" : "Show key"}</button>
+          <button className="ghost" onClick={() => void api.live(token, "/broadcasts/" + input.id + "/rotate", "POST").then((replacement) => {
+            setInput(replacement); setCopyNotice("Stream key rotated.");
+          }).catch((reason) => setError(reason.message))}>Rotate key</button>
+        </div>
+        {copyNotice && <p role="status">{copyNotice}</p>}
       </>}
       <button className="primary" disabled={busy} onClick={() => void end()}>End stream</button>
     </> : <form className="live-form" onSubmit={(event) => void start(event)}>
@@ -147,32 +278,49 @@ function Studio({ token, onCreated }: { token: string; onCreated: (id: string) =
       <label>Category <select value={category} onChange={(event) => setCategory(event.target.value)}>
         {categories.map((item) => <option key={item}>{item}</option>)}
       </select></label>
-      <label>Source <select value={source} onChange={(event) => {
+      <label>Source <select disabled={busy} value={source} onChange={(event) => {
         stopCamera(); setReady(false); setSource(event.target.value === "obs" ? "obs" : "browser");
       }}><option value="browser">Browser camera</option><option value="obs">OBS</option></select></label>
       <label className="live-check"><input type="checkbox" checked={record} onChange={(event) => setRecord(event.target.checked)} /> Record a private replay</label>
       <p className="note">Your live video and chat are public.</p>
       {source === "browser" && !ready && <button type="button" className="ghost" disabled={busy} onClick={() => void previewCamera()}>Preview camera and microphone</button>}
-      <button className="primary" disabled={busy || (source === "browser" && !ready)}>{source === "obs" ? "Get OBS settings" : "Go live"}</button>
+      <button className="primary" disabled={busy || title.trim().length < 3 || (source === "browser" && !ready)}>{source === "obs" ? "Get OBS settings" : busy && ready ? "Connecting camera…" : "Go live"}</button>
     </form>}
-    {ready && <video ref={preview} autoPlay muted playsInline aria-label="Camera preview" />}
+    {ready && <>
+    <div className="live-stage live-preview">
+      <video ref={preview} autoPlay muted playsInline aria-label="Camera preview" />
+      <button className="ghost live-stage-status" aria-pressed={!mic} onClick={() => {
+        stream.current?.getAudioTracks().forEach((track) => { track.enabled = !mic; });
+        setMic(!mic);
+      }}>{mic ? "Mute microphone" : "Unmute microphone"}</button>
+    </div>
+    {cameras.length > 1 && <label className="live-camera-picker">Camera view
+      <select disabled={busy} value={cameraId} onChange={(event) => void switchCamera(event.target.value)}>
+        {!cameras.some((camera) => camera.deviceId === cameraId) && <option value={cameraId}>Current camera</option>}
+        {cameras.map((camera, index) => <option key={camera.deviceId} value={camera.deviceId}>{camera.label || "Camera " + (index + 1)}</option>)}
+      </select>
+    </label>}
+    </>}
   </section>;
 }
 
-function Watch({ id, token }: { id: string; token?: string }) {
+function Watch({ id, token, studioOwnsStream }: { id: string; token?: string; studioOwnsStream: boolean }) {
   const [item, setItem] = useState<Broadcast>();
   const [chat, setChat] = useState<Chat[]>([]);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [refreshError, setRefreshError] = useState("");
+  const chatList = useRef<HTMLUListElement>(null);
+  const followChat = useRef(true);
   const endpoint = "/broadcasts/" + id;
   const refresh = () => api.live(token, endpoint).then(setItem);
   useEffect(() => {
     let active = true;
     const update = () => void api.live(token, endpoint).then((value) => {
-      if (active) { setItem(value); setError(""); }
+      if (active) { setItem(value); setRefreshError(""); }
     }).catch((failure) => {
-      if (active) { setItem(undefined); setError(failure.message); }
+      if (active) setRefreshError(failure.message);
     });
     update();
     const timer = window.setInterval(update, 4000);
@@ -193,6 +341,9 @@ function Watch({ id, token }: { id: string; token?: string }) {
     connect();
     return () => { stopped = true; window.clearTimeout(retry); socket.close(); };
   }, [id, item?.state]);
+  useEffect(() => {
+    if (followChat.current && chatList.current) chatList.current.scrollTop = chatList.current.scrollHeight;
+  }, [chat]);
   const action = async (part: string, method: string, body?: unknown) => {
     setError("");
     try { await api.live(token, endpoint + part, method, body); await refresh(); }
@@ -204,16 +355,20 @@ function Watch({ id, token }: { id: string; token?: string }) {
     if (reason?.trim()) void action("/report", "POST", { reason, chat_id }).then(() => setNotice("Report submitted.")).catch(() => {});
   }
   return <section className="live-watch">
-    {error && <p role="alert" className="warn">{error}</p>}
+    {(error || refreshError) && <p role="alert" className="warn">{error || refreshError}</p>}
     {notice && <p role="status">{notice}</p>}
+    {!item && !refreshError && <p role="status">Loading broadcast…</p>}
     {item && <>
       <section className="live-panel">
-        {item.playback ? <Player url={item.playback} title={item.title} /> : <p role="status">{item.state === "starting" ? "Waiting for video" : item.replay === "processing" ? "Processing replay" : "Broadcast ended"}</p>}
+        {item.playback ? <Player url={item.playback} title={item.title} live={item.state === "live"} /> :
+          <div className="live-stage live-placeholder" role="status">
+            {item.state === "starting" ? "Waiting for the first video frames…" : item.replay === "processing" ? "Processing replay…" : "Broadcast ended"}
+          </div>}
         <h2>{item.title}</h2>
         <p className="note">@{item.channel} · {item.category}</p>
         {token && !item.mine && <button className="ghost" onClick={() => doAction("/follow", item.following ? "DELETE" : "PUT")}>{item.following ? "Unfollow" : "Follow"}</button>}
         {token && <button className="ghost" onClick={() => report()}>Report broadcast</button>}
-        {item.can_moderate && item.state !== "ended" && <button className="ghost" onClick={() => doAction("/end", "POST")}>End broadcast</button>}
+        {item.can_moderate && !studioOwnsStream && item.state !== "ended" && <button className="ghost" onClick={() => doAction("/end", "POST")}>End broadcast</button>}
         {item.mine && item.replay === "ready" && <button className="primary" onClick={() => doAction("/replay", "PUT")}>Publish replay</button>}
         {item.can_moderate && item.replay === "published" && <button className="ghost" onClick={() => doAction("/replay?unpublish=true", "PUT")}>Unpublish replay</button>}
         {item.can_moderate && ["ready", "published"].includes(item.replay) &&
@@ -224,7 +379,11 @@ function Watch({ id, token }: { id: string; token?: string }) {
       </section>
       {item.state === "live" && <aside className="live-panel">
         <h2>Live chat</h2>
-        <ul className="live-chat" aria-label="Live messages">{chat.map((entry) => <li key={entry.id}>
+        {!chat.length && <p className="note">No messages yet.</p>}
+        <ul ref={chatList} className="live-chat" aria-label="Live messages" onScroll={(event) => {
+          const list = event.currentTarget;
+          followChat.current = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+        }}>{chat.map((entry) => <li key={entry.id}>
           <strong>@{entry.handle}</strong> {entry.text}
           {token && <button className="ghost" onClick={() => report(entry.id)}>Report</button>}
           {item.can_moderate && <select aria-label={"Moderate @" + entry.handle} value="" onChange={(event) => {
@@ -249,7 +408,10 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
   const [reports, setReports] = useState<Report[]>([]);
   const [selected, setSelected] = useState(id);
   const [studio, setStudio] = useState(false);
+  const [studioStream, setStudioStream] = useState<string>();
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
   const [offset, setOffset] = useState(0);
   const [next, setNext] = useState<number | null>(null);
   useEffect(() => { setSelected(id); }, [id]);
@@ -263,6 +425,7 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
   useEffect(() => {
     if (!status?.enabled || selected) return;
     let active = true;
+    setLoading(true);
     const timer = window.setTimeout(() => {
       const params = new URLSearchParams({ view, q: query, offset: String(offset) });
       if (category) params.set("category", category);
@@ -270,10 +433,12 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
         : api.live(token, "/broadcasts?" + params).then((result) => {
           if (active) { setItems(result.items); setNext(result.next); }
         });
-      void request.then(() => { if (active) setError(""); }).catch((failure) => { if (active) setError(failure.message); });
+      void request.then(() => { if (active) setError(""); }).catch((failure) => {
+        if (active) setError(failure.message);
+      }).finally(() => { if (active) setLoading(false); });
     }, 200);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [status?.enabled, token, view, query, category, selected, offset]);
+  }, [status?.enabled, token, view, query, category, selected, offset, revision]);
   const open = (target?: string) => {
     setSelected(target);
     if (!embedded) navigate(target ? "/live/" + target : "/live");
@@ -281,19 +446,24 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
   return <div className="pane bleep-live">
     <header className="live-header"><BleepLogo /><h1>BleepLive</h1>
       {!embedded && <a href="/app">Open Bleep</a>}
-      {status?.enabled && status.can_broadcast && token && <button className="primary" onClick={() => setStudio(!studio)}>{studio ? "Close studio" : "Go live"}</button>}
+      {status?.enabled && status.can_broadcast && token && !studioStream && <button className="primary" onClick={() => setStudio(!studio)}>{studio ? "Close studio" : "Go live"}</button>}
     </header>
     {!status && <p role="status">Loading BleepLive…</p>}
     {status && !status.enabled && <p>BleepLive is unavailable.</p>}
     {status?.enabled && <>
-      {studio && token && <Studio token={token} onCreated={open} />}
-      {selected ? <><button className="ghost" onClick={() => open()}>Browse broadcasts</button><Watch key={selected} id={selected} token={token} /></> : <>
+      {studio && token && <Studio token={token} onCreated={(target) => { setStudioStream(target); open(target); }}
+        onEnded={() => { setStudioStream(undefined); setRevision((value) => value + 1); }} />}
+      {selected ? <><button className="ghost" onClick={() => open()}>Browse broadcasts</button><Watch key={selected} id={selected} token={token} studioOwnsStream={studioStream === selected} /></> : <>
         <nav className="live-tabs" aria-label="Broadcast views">
           {["live", ...(token ? ["following"] : []), "replays", ...(token && status.can_broadcast ? ["mine"] : []), ...(status.moderator ? ["reports"] : [])].map((item) =>
             <button className="ghost" aria-pressed={view === item} key={item} onClick={() => { setView(item); setOffset(0); }}>
               {({ live: "Live", following: "Following", replays: "Replays", mine: "My broadcasts", reports: "Reports" } as Record<string, string>)[item]}
             </button>)}
         </nav>
+        <div className="live-actions">
+          <button className="ghost" disabled={loading} onClick={() => setRevision((value) => value + 1)}>Refresh</button>
+          {loading && <p className="note" role="status">Loading broadcasts…</p>}
+        </div>
         {error && <p role="alert" className="warn">{error}</p>}
         {view === "reports" ? reports.map((report) => <article className="live-panel" key={report.id}>
           <p>{report.reason}</p><button className="ghost" onClick={() => open(report.broadcast_id)}>Review broadcast</button>
@@ -306,9 +476,12 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
               <option value="">All categories</option>{categories.map((item) => <option key={item}>{item}</option>)}
             </select></label>
           </div>
-          {!items.length && <p>No broadcasts to show.</p>}
-          <div className="live-grid">{items.map((item) => <button type="button" className="live-tile" key={item.id} onClick={() => open(item.id)}>
-            <span className="live-tile-state">{item.state === "live" ? "Live" : item.replay === "published" ? "Replay" : item.replay}</span>
+          {!loading && !error && !items.length && <div className="live-panel live-empty">
+            <h2>{query || category ? "No matching broadcasts" : view === "live" ? "Nobody is live right now" : view === "following" ? "Nobody you follow is live" : view === "replays" ? "No published replays" : "No broadcasts yet"}</h2>
+            {view === "live" && !query && !category && <button className="ghost" onClick={() => { setView("replays"); setOffset(0); }}>Browse replays</button>}
+          </div>}
+          <div className="live-grid" aria-busy={loading}>{items.map((item) => <button type="button" className="live-tile" key={item.id} onClick={() => open(item.id)}>
+            <span className="live-tile-state" data-live={item.state === "live"}>{item.state === "live" ? "Live" : item.state === "starting" ? "Starting" : item.replay === "published" ? "Replay" : item.replay === "ready" ? "Private replay" : item.replay === "processing" ? "Processing replay" : "Ended"}</span>
             <strong>{item.title}</strong><span>@{item.channel} · {item.category}</span>
           </button>)}</div>
           {offset > 0 && <button className="ghost" onClick={() => setOffset(Math.max(0, offset - 24))}>Previous</button>}

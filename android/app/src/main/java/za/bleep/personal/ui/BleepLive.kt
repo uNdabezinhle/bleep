@@ -2,6 +2,8 @@
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -30,6 +32,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.library.generic.GenericStream
+import com.pedro.library.util.sources.video.Camera2Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -323,6 +326,17 @@ private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
             override fun onAuthSuccess() = Unit
         })
     }
+    val cameraSource = encoder.videoSource as? Camera2Source
+    val canFlipCamera = remember(context, cameraReady) {
+        if (!cameraReady || cameraSource == null) false
+        else runCatching {
+            val manager = context.getSystemService(CameraManager::class.java)
+            val directions = manager.cameraIdList.map { id ->
+                manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
+            }
+            CameraCharacteristics.LENS_FACING_FRONT in directions && CameraCharacteristics.LENS_FACING_BACK in directions
+        }.getOrDefault(false)
+    }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         preparing = result.values.all { it } && result.isNotEmpty()
         if (!preparing) message = "Camera and microphone permissions are required."
@@ -367,6 +381,10 @@ private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
             })
         }
     }, modifier = Modifier.fillMaxWidth().height(220.dp))
+    if (cameraReady && canFlipCamera) TextButton(enabled = !busy, onClick = {
+        try { cameraSource?.switchCamera() }
+        catch (_: Exception) { message = "Could not switch cameras." }
+    }) { Text("Flip camera") }
     if (active == null) {
         TextButton(enabled = !busy && cameraReady && title.trim().length >= 3, onClick = {
             busy = true

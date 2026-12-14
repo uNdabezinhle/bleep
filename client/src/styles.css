@@ -422,9 +422,21 @@ input:focus, textarea:focus { border-color: var(--accent); }
 .live-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); margin-block: 16px; }
 .live-tile { display: grid; text-align: left; justify-items: start; gap: 10px; background: var(--sunken); border: 1px solid var(--line); border-radius: 14px; padding: 20px; color: inherit; }
 .live-tile-state { font-size: .75rem; text-transform: uppercase; color: var(--accent); }
+.live-tile:hover, .live-tile:focus-visible { border-color: var(--accent); background: var(--elev); }
+.live-tile-state[data-live="true"] { color: var(--danger); font-weight: 700; }
+.live-tile-state[data-live="true"]::before { content: ""; display: inline-block; width: .5em; height: .5em; margin-inline-end: .5em; border-radius: 50%; background: currentColor; vertical-align: .13em; }
 .live-watch { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 16px; align-items: start; margin-block: 12px; }
+.live-watch > :is([role="alert"], [role="status"]) { grid-column: 1 / -1; margin-block: 0; }
 .live-panel { min-width: 0; border: 1px solid var(--line); background: var(--sunken); border-radius: 14px; padding: 16px; margin-block: 8px; }
 .live-panel video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #050912; border-radius: 10px; object-fit: contain; }
+.live-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.live-stage { position: relative; border-radius: 10px; background: #050912; }
+.live-placeholder { display: grid; place-items: center; aspect-ratio: 16 / 9; color: var(--muted); text-align: center; padding: 1rem; }
+.live-stage-status { position: absolute; inset: 12px auto auto 12px; border-radius: 8px; padding: 6px 10px; background: #101827; color: #f1f5ff; }
+.live-preview { margin-block-start: 12px; max-width: 36rem; }
+.live-camera-picker { max-width: 36rem; margin-block: 10px; }
+.live-empty { margin-block: 16px; padding: clamp(16px, 5vw, 36px); }
+.live-empty h2 { margin-block-start: 0; }
 .live-form { display: grid; gap: 10px; max-width: 36rem; }
 .live-form label.live-check { display: flex; align-items: center; }
 .live-form input[type="checkbox"] { width: auto; }
