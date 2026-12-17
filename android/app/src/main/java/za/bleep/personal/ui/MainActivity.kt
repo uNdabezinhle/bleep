@@ -572,7 +572,7 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
                                 val stored = runCatching { pendingVault.load(pin) }
                                     .getOrElse { error("Enter the PIN you already set on this device.") }
                                 check(stored.getString("mailbox") == link.code.mailbox) { "This local vault was set up for a different account." }
-                            } else pendingVault.save(pin, JSONObject().put("mailbox", link.code.mailbox))
+                            } else pendingVault.save(pin, org.json.JSONObject().put("mailbox", link.code.mailbox))
                         }
                         error = ""
                         localVaultReady = true
