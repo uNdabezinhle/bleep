@@ -3,10 +3,12 @@ import { iceServers } from "../calls/ice";
 import { api } from "../net/api";
 import { navigate } from "../site/router";
 import { BleepLogo } from "./BleepLogo";
+import { EmojiPicker, insertEmoji } from "./EmojiPicker";
 
 type Broadcast = {
   id: string; title: string; channel: string; category: string; state: string;
   replay: string; playback: string | null; mine: boolean; can_moderate: boolean; following?: boolean;
+  paused?: boolean;
 };
 type Ingest = { id: string; key: string; rtmps: string; whip: string; whip_token: string };
 type Chat = { id: string; handle: string; text: string };
@@ -107,12 +109,14 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [mic, setMic] = useState(true);
+  const [paused, setPaused] = useState(false);
   const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
   const [cameraId, setCameraId] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [copyNotice, setCopyNotice] = useState("");
   const preview = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
+  const holding = useRef<{ track: MediaStreamTrack; timer: number } | undefined>(undefined);
   const peer = useRef<RTCPeerConnection | null>(null);
   const pending = useRef<AbortController | null>(null);
   const mounted = useRef(false);
@@ -122,6 +126,14 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
     peer.current = null;
     stream.current?.getTracks().forEach((track) => track.stop());
     stream.current = null;
+    releaseHolding();
+  }
+  function releaseHolding() {
+    const slate = holding.current;
+    if (!slate) return;
+    window.clearInterval(slate.timer);
+    slate.track.stop();
+    holding.current = undefined;
   }
   useEffect(() => {
     mounted.current = true;
@@ -166,6 +178,7 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
       const [track] = capture.getVideoTracks();
       try {
         if (!track || stream.current !== current) return;
+        track.enabled = !paused;
         await sender?.replaceTrack(track);
         if (stream.current !== current) return;
         current.removeTrack(previous);
@@ -244,7 +257,7 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
     setReady(false); setBusy(true);
     try {
       await api.live(token, "/broadcasts/" + input.id + "/end", "POST");
-      setInput(undefined); setShowKey(false); setCopyNotice("");
+      setInput(undefined); setShowKey(false); setCopyNotice(""); setPaused(false);
       onEnded();
     }
     catch (reason) { setError((reason as Error).message); }
@@ -253,6 +266,55 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
   async function copy(value: string, label: string) {
     try { await navigator.clipboard.writeText(value); setCopyNotice(label + " copied."); }
     catch { setError("Could not copy " + label.toLowerCase() + "."); }
+  }
+  async function togglePause() {
+    if (!input || !stream.current || busy) return;
+    const capture = stream.current;
+    const camera = capture.getVideoTracks()[0];
+    const sender = peer.current?.getSenders().find((item) => item.track === camera || item.track === holding.current?.track);
+    setBusy(true);
+    setError("");
+    if (!paused) {
+      capture.getTracks().forEach((track) => { track.enabled = false; });
+      setPaused(true);
+    }
+    try {
+      if (!paused && camera && sender && typeof HTMLCanvasElement.prototype.captureStream === "function") {
+        const canvas = document.createElement("canvas");
+        canvas.width = camera.getSettings().width ?? 1280;
+        canvas.height = camera.getSettings().height ?? 720;
+        const context = canvas.getContext("2d");
+        if (context) {
+          const draw = () => {
+            context.fillStyle = "#050912";
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            context.fillStyle = "#fff";
+            context.font = `${canvas.height / 13}px sans-serif`;
+            context.textAlign = "center";
+            context.textBaseline = "middle";
+            context.fillText("Broadcast paused", canvas.width / 2, canvas.height / 2);
+          };
+          draw();
+          const [track] = canvas.captureStream(10).getVideoTracks();
+          if (track) {
+            holding.current = { track, timer: window.setInterval(draw, 100) };
+            // The original camera is disabled even if the encoder rejects the slate track.
+            await sender.replaceTrack(track).catch(() => releaseHolding());
+          }
+        }
+      }
+      await api.live(token, "/broadcasts/" + input.id + "/pause", "PUT", { paused: !paused });
+      if (paused && stream.current === capture) {
+        if (holding.current && camera && sender) {
+          await sender.replaceTrack(camera);
+          releaseHolding();
+        }
+        capture.getTracks().forEach((track) => { track.enabled = track.kind === "video" || mic; });
+        setPaused(false);
+      }
+    } catch {
+      setError("Could not update the room. Camera and microphone remain paused.");
+    } finally { setBusy(false); }
   }
   return <section className="live-panel live-studio">
     <h2>Creator studio</h2>
@@ -272,7 +334,10 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
         </div>
         {copyNotice && <p role="status">{copyNotice}</p>}
       </>}
-      <button className="primary" disabled={busy} onClick={() => void end()}>End stream</button>
+      <div className="live-actions">
+        {source === "browser" && <button className="ghost" disabled={busy} onClick={() => void togglePause()}>{paused ? "Resume broadcast" : "Pause broadcast"}</button>}
+        <button className="primary" disabled={busy} onClick={() => void end()}>End stream</button>
+      </div>
     </> : <form className="live-form" onSubmit={(event) => void start(event)}>
       <label>Title <input required minLength={3} maxLength={120} value={title} onChange={(event) => setTitle(event.target.value)} /></label>
       <label>Category <select value={category} onChange={(event) => setCategory(event.target.value)}>
@@ -289,13 +354,14 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
     {ready && <>
     <div className="live-stage live-preview">
       <video ref={preview} autoPlay muted playsInline aria-label="Camera preview" />
-      <button className="ghost live-stage-status" aria-pressed={!mic} onClick={() => {
+      {paused && <div className="live-paused" role="status">Broadcast paused</div>}
+      <button disabled={paused} className="ghost live-stage-status" aria-pressed={!mic} onClick={() => {
         stream.current?.getAudioTracks().forEach((track) => { track.enabled = !mic; });
         setMic(!mic);
       }}>{mic ? "Mute microphone" : "Unmute microphone"}</button>
     </div>
     {cameras.length > 1 && <label className="live-camera-picker">Camera view
-      <select disabled={busy} value={cameraId} onChange={(event) => void switchCamera(event.target.value)}>
+      <select disabled={busy || paused} value={cameraId} onChange={(event) => void switchCamera(event.target.value)}>
         {!cameras.some((camera) => camera.deviceId === cameraId) && <option value={cameraId}>Current camera</option>}
         {cameras.map((camera, index) => <option key={camera.deviceId} value={camera.deviceId}>{camera.label || "Camera " + (index + 1)}</option>)}
       </select>
@@ -304,7 +370,7 @@ function Studio({ token, onCreated, onEnded }: { token: string; onCreated: (id: 
   </section>;
 }
 
-function Watch({ id, token, studioOwnsStream }: { id: string; token?: string; studioOwnsStream: boolean }) {
+function Watch({ id, token, studioOwnsStream, immersive }: { id: string; token?: string; studioOwnsStream: boolean; immersive: boolean }) {
   const [item, setItem] = useState<Broadcast>();
   const [chat, setChat] = useState<Chat[]>([]);
   const [message, setMessage] = useState("");
@@ -312,6 +378,9 @@ function Watch({ id, token, studioOwnsStream }: { id: string; token?: string; st
   const [notice, setNotice] = useState("");
   const [refreshError, setRefreshError] = useState("");
   const chatList = useRef<HTMLUListElement>(null);
+  const composer = useRef<HTMLInputElement>(null);
+  const stage = useRef<HTMLElement>(null);
+  const [showChat, setShowChat] = useState(true);
   const followChat = useRef(true);
   const endpoint = "/broadcasts/" + id;
   const refresh = () => api.live(token, endpoint).then(setItem);
@@ -354,18 +423,26 @@ function Watch({ id, token, studioOwnsStream }: { id: string; token?: string; st
     const reason = window.prompt("Why are you reporting this?");
     if (reason?.trim()) void action("/report", "POST", { reason, chat_id }).then(() => setNotice("Report submitted.")).catch(() => {});
   }
-  return <section className="live-watch">
+  return <section ref={stage} className={"live-watch" + (immersive && item?.state === "live" && !studioOwnsStream ? " live-immersive" : "")}>
     {(error || refreshError) && <p role="alert" className="warn">{error || refreshError}</p>}
     {notice && <p role="status">{notice}</p>}
     {!item && !refreshError && <p role="status">Loading broadcast…</p>}
     {item && <>
-      <section className="live-panel">
-        {item.playback ? <Player url={item.playback} title={item.title} live={item.state === "live"} /> :
+      <section className={"live-panel live-watch-video" + (studioOwnsStream ? " live-studio-monitor" : "")}>
+        {item.paused && !studioOwnsStream && <div className="live-paused" role="status">Broadcast paused</div>}
+        {studioOwnsStream ? null : item.playback ? <Player url={item.playback} title={item.title} live={item.state === "live"} /> :
           <div className="live-stage live-placeholder" role="status">
             {item.state === "starting" ? "Waiting for the first video frames…" : item.replay === "processing" ? "Processing replay…" : "Broadcast ended"}
           </div>}
         <h2>{item.title}</h2>
         <p className="note">@{item.channel} · {item.category}</p>
+        {item.state === "live" && <>
+          <button className="ghost" onClick={() => setShowChat(!showChat)}>{showChat ? "Hide chat" : "Show chat"}</button>
+          {!studioOwnsStream && <button className="ghost" onClick={() => {
+            if (document.fullscreenElement === stage.current) void document.exitFullscreen().catch(() => {});
+            else void stage.current?.requestFullscreen?.().catch(() => {});
+          }}>Toggle browser full screen</button>}
+        </>}
         {token && !item.mine && <button className="ghost" onClick={() => doAction("/follow", item.following ? "DELETE" : "PUT")}>{item.following ? "Unfollow" : "Follow"}</button>}
         {token && <button className="ghost" onClick={() => report()}>Report broadcast</button>}
         {item.can_moderate && !studioOwnsStream && item.state !== "ended" && <button className="ghost" onClick={() => doAction("/end", "POST")}>End broadcast</button>}
@@ -377,7 +454,7 @@ function Watch({ id, token, studioOwnsStream }: { id: string; token?: string; st
           void navigator.clipboard.writeText(location.origin + "/live/" + id).then(() => setNotice("Link copied.")).catch(() => setError("Could not copy the link."));
         }}>Copy watch link</button>
       </section>
-      {item.state === "live" && <aside className="live-panel">
+      {item.state === "live" && showChat && <aside className="live-panel live-chat-overlay">
         <h2>Live chat</h2>
         {!chat.length && <p className="note">No messages yet.</p>}
         <ul ref={chatList} className="live-chat" aria-label="Live messages" onScroll={(event) => {
@@ -392,7 +469,8 @@ function Watch({ id, token, studioOwnsStream }: { id: string; token?: string; st
         </li>)}</ul>
         {token ? <form className="live-form" onSubmit={(event) => {
           event.preventDefault(); if (message.trim()) void action("/chat", "POST", { text: message }).then(() => setMessage("")).catch(() => {});
-        }}><label>Message <input maxLength={400} value={message} onChange={(event) => setMessage(event.target.value)} /></label><button className="primary">Send</button></form>
+        }}><label>Message <input ref={composer} maxLength={400} value={message} onChange={(event) => setMessage(event.target.value)} /></label>
+          <div className="live-actions"><EmojiPicker onPick={(emoji) => insertEmoji(composer.current, message, setMessage, emoji, 400)} /><button className="primary">Send</button></div></form>
           : <a href={`/signin?live=${id}`}>Sign in to chat</a>}
       </aside>}
     </>}
@@ -409,12 +487,18 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
   const [selected, setSelected] = useState(id);
   const [studio, setStudio] = useState(false);
   const [studioStream, setStudioStream] = useState<string>();
+  const [immersive, setImmersive] = useState(true);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [revision, setRevision] = useState(0);
   const [offset, setOffset] = useState(0);
   const [next, setNext] = useState<number | null>(null);
-  useEffect(() => { setSelected(id); }, [id]);
+  useEffect(() => { setSelected(id); setImmersive(true); }, [id]);
+  useEffect(() => {
+    function exit(event: KeyboardEvent) { if (event.key === "Escape") setImmersive(false); }
+    window.addEventListener("keydown", exit);
+    return () => window.removeEventListener("keydown", exit);
+  }, []);
   useEffect(() => {
     let active = true;
     void api.live(token, "/status").then((value) => { if (active) setStatus(value); }).catch(() => {
@@ -441,9 +525,10 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
   }, [status?.enabled, token, view, query, category, selected, offset, revision]);
   const open = (target?: string) => {
     setSelected(target);
+    setImmersive(true);
     if (!embedded) navigate(target ? "/live/" + target : "/live");
   };
-  return <div className="pane bleep-live">
+  return <div className={"pane bleep-live" + (selected && immersive ? " live-room-open" : "") + (studioStream === selected && studioStream && immersive ? " live-creator-room" : "")}>
     <header className="live-header"><BleepLogo /><h1>BleepLive</h1>
       {!embedded && <a href="/app">Open Bleep</a>}
       {status?.enabled && status.can_broadcast && token && !studioStream && <button className="primary" onClick={() => setStudio(!studio)}>{studio ? "Close studio" : "Go live"}</button>}
@@ -453,7 +538,10 @@ export function BleepLive({ id, token, embedded = false }: { id?: string; token?
     {status?.enabled && <>
       {studio && token && <Studio token={token} onCreated={(target) => { setStudioStream(target); open(target); }}
         onEnded={() => { setStudioStream(undefined); setRevision((value) => value + 1); }} />}
-      {selected ? <><button className="ghost" onClick={() => open()}>Browse broadcasts</button><Watch key={selected} id={selected} token={token} studioOwnsStream={studioStream === selected} /></> : <>
+      {selected ? <><div className="live-room-navigation">
+        <button className="ghost" onClick={() => open()}>Browse broadcasts</button>
+        <button className="ghost" onClick={() => setImmersive(!immersive)}>{immersive ? "Exit full screen" : "Full screen"}</button>
+      </div><Watch key={selected} id={selected} token={token} immersive={immersive} studioOwnsStream={studioStream === selected} /></> : <>
         <nav className="live-tabs" aria-label="Broadcast views">
           {["live", ...(token ? ["following"] : []), "replays", ...(token && status.can_broadcast ? ["mine"] : []), ...(status.moderator ? ["reports"] : [])].map((item) =>
             <button className="ghost" aria-pressed={view === item} key={item} onClick={() => { setView(item); setOffset(0); }}>

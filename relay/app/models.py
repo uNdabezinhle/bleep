@@ -315,6 +315,7 @@ class LiveBroadcast(Base):
     key_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
     publisher_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     record: Mapped[bool] = mapped_column(Boolean)
+    paused: Mapped[bool] = mapped_column(Boolean, default=False)
     replay: Mapped[str] = mapped_column(String(20), default="none", index=True)
     recorded_bytes: Mapped[int] = mapped_column(default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

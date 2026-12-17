@@ -183,7 +183,7 @@ fun CommunitiesPane(session: Session) {
                 Moderation(currentPost)
             }
             if (joined) {
-                Field(if (postPath == null) "Write a post" else "Add a comment", draft) { draft = it.take(4000) }
+                EmojiField(if (postPath == null) "Write a post" else "Add a comment", draft, 4000) { draft = it }
                 if (postPath == null) TextButton(enabled = !busy, onClick = {
                     pickAttachment.launch(arrayOf("image/png", "image/jpeg", "image/webp", "video/mp4"))
                 }) { Text(if (attachment == null) "Attach image or video" else "Change attachment") }

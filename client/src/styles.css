@@ -435,6 +435,31 @@ input:focus, textarea:focus { border-color: var(--accent); }
 .live-stage-status { position: absolute; inset: 12px auto auto 12px; border-radius: 8px; padding: 6px 10px; background: #101827; color: #f1f5ff; }
 .live-preview { margin-block-start: 12px; max-width: 36rem; }
 .live-camera-picker { max-width: 36rem; margin-block: 10px; }
+.live-room-navigation { display: flex; flex-wrap: wrap; gap: 8px; }
+.live-room-open:has(.live-immersive), .live-creator-room {
+  position: fixed; inset: 0; z-index: 50; overflow: auto; background: var(--bg);
+  margin: 0; border-radius: 0; max-width: none; padding: 12px;
+}
+.live-room-open:has(.live-immersive) > .live-header, .live-creator-room > .live-header { display: none; }
+.live-immersive, .live-watch:fullscreen, .live-creator-room .live-watch { position: relative; display: block; background: var(--bg); }
+.live-watch-video { position: relative; }
+.live-immersive .live-stage video, .live-creator-room .live-stage video, .live-watch:fullscreen .live-stage video {
+  height: min(77dvh, 100vw); width: 100%; object-fit: contain;
+}
+.live-creator-room .live-studio { position: relative; }
+.live-creator-room .live-preview { max-width: none; }
+.live-paused { position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; pointer-events: none; background: #050912; color: white; font-size: 1.3rem; border-radius: 10px; }
+.live-watch-video > .live-paused { inset: 16px 16px auto; aspect-ratio: 16 / 9; max-height: 65dvh; }
+.live-immersive .live-chat-overlay, .live-watch:fullscreen .live-chat-overlay {
+  position: absolute; z-index: 2; right: 12px; top: 12px; width: min(22rem, 65%); max-height: 60dvh;
+  overflow: auto; background: rgb(5 9 18 / 84%);
+}
+.live-creator-room .live-chat-overlay { position: fixed; right: 18px; bottom: 18px; z-index: 2; width: min(22rem, 65%); max-height: 45dvh; overflow: auto; background: rgb(5 9 18 / 84%); }
+.live-chat-overlay .live-chat { max-height: 28dvh; }
+.emoji-composer { display: flex; align-items: flex-end; gap: 6px; flex: 1; min-width: 0; }
+.emoji-composer > :first-child { flex: 1; min-width: 0; }
+.emoji-picker { display: inline-flex; position: relative; }
+.emoji-options { position: absolute; z-index: 5; right: 0; bottom: 100%; display: grid; grid-template-columns: repeat(4, minmax(34px, 1fr)); gap: 3px; background: var(--elev); padding: 6px; border: 1px solid var(--line); border-radius: 8px; }
 .live-empty { margin-block: 16px; padding: clamp(16px, 5vw, 36px); }
 .live-empty h2 { margin-block-start: 0; }
 .live-form { display: grid; gap: 10px; max-width: 36rem; }

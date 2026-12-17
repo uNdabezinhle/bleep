@@ -24,7 +24,7 @@ def test_live_pilot_broadcast_chat_and_private_replay(monkeypatch):
         monkeypatch.setattr(settings, "bleep_live_rtmps", "rtmps://media.example.test:1936")
         monkeypatch.setattr(settings, "bleep_live_worker_secret", "test-worker-secret".ljust(32, "x"))
         worker = {"Authorization": "Bearer " + settings.bleep_live_worker_secret}
-        body = {"title": "Live from Bleep", "category": "talk", "source": "obs", "record": True}
+        body = {"title": "Live from Bleep", "category": "talk", "source": "android", "record": True}
         assert c.post("/v1/live/broadcasts", headers=viewer, json=body).status_code == 403
         created = c.post("/v1/live/broadcasts", headers=owner, json=body)
         assert created.status_code == 201, created.text
@@ -48,12 +48,18 @@ def test_live_pilot_broadcast_chat_and_private_replay(monkeypatch):
         assert publish(rotated["key"], "different").status_code == 403
         assert c.post(jobs, headers=worker, json={"event": "ready"}).json()["state"] == "live"
         assert c.get(path, headers=HDR).json()["playback"].endswith("/index.m3u8")
+        assert c.put(path + "/pause", headers=viewer, json={"paused": True}).status_code == 404
+        assert c.put(path + "/pause", headers=owner, json={"paused": True}).json() == {"paused": True}
+        paused = c.get(path, headers=HDR).json()
+        assert paused["paused"] and paused["state"] == "live" and paused["playback"].endswith("/index.m3u8")
         assert c.put(path + "/follow", headers=viewer).json()["following"]
         assert c.get("/v1/live/broadcasts?view=following", headers=viewer).json()["items"][0]["id"] == id
         assert c.post(path + "/chat", headers=HDR, json={"text": "hi"}).status_code == 401
-        sent = c.post(path + "/chat", headers=viewer, json={"text": "hello"}).json()["id"]
+        sent = c.post(path + "/chat", headers=viewer, json={"text": "🎉"}).json()["id"]
         with c.websocket_connect(path + "/chat") as socket:
-            assert socket.receive_json()["items"] == [{"id": sent, "handle": "viewer", "text": "hello"}]
+            assert socket.receive_json()["items"] == [{"id": sent, "handle": "viewer", "text": "🎉"}]
+        assert c.put(path + "/pause", headers=owner, json={"paused": False}).json() == {"paused": False}
+        assert not c.get(path, headers=HDR).json()["paused"]
         assert c.post(path + f"/chat/{sent}/moderate", headers=viewer, json={"action": "ban"}).status_code == 404
         assert c.post(path + f"/chat/{sent}/moderate", headers=owner, json={"action": "ban"}).status_code == 200
         assert c.post(path + "/chat", headers=viewer, json={"text": "again"}).status_code == 403

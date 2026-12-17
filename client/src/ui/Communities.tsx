@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { EmojiComposer } from "./EmojiPicker";
 import { api } from "../net/api";
 
 type Room = { id: string; name: string; description: string; joined: boolean; owner: boolean };
@@ -182,7 +183,7 @@ export function Communities({ token, name }: { token: string; name: string }) {
           else await open(room.id);
         });
       }}>
-        <label>{post ? "Add a comment" : "Write a post"}<textarea required maxLength={4000} value={draft} onChange={(e) => setDraft(e.target.value)} /></label>
+        <EmojiComposer value={draft} onChange={setDraft} limit={4000}><label>{post ? "Add a comment" : "Write a post"}<textarea required maxLength={4000} value={draft} onChange={(e) => setDraft(e.target.value)} /></label></EmojiComposer>
         {!post && <label>Image or video (up to 4 MiB)<input type="file" accept="image/png,image/jpeg,image/webp,video/mp4" onChange={(e) => setFile(e.target.files?.[0] ?? null)} /></label>}
         <button className="primary" disabled={busy || !draft.trim()}>{post ? "Comment" : "Publish post"}</button>
       </form>}

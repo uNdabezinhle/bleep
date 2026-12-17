@@ -121,16 +121,33 @@ private val Mute = Color(0xFFB3C2D9)
 private val Bad = Color(0xFFD46767)
 
 class MainActivity : ComponentActivity() {
+    private var registerLink by mutableStateOf<android.net.Uri?>(null)
+
+    private fun receiveLink(incoming: android.content.Intent) {
+        val uri = incoming.data ?: return
+        if (incoming.action == android.content.Intent.ACTION_VIEW && uri.scheme == "https" &&
+            uri.host == "bleep.de5.net" && uri.path == "/register" && uri.port in listOf(-1, 443)) {
+            registerLink = uri
+            incoming.data = null
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        receiveLink(intent)
         window.setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE, android.view.WindowManager.LayoutParams.FLAG_SECURE)
         val app = application as BleepApp
-        setContent { BleepRoot(app) }
+        setContent { BleepRoot(app, registerLink) { registerLink = null } }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        receiveLink(intent)
     }
 }
 
 @Composable
-fun BleepRoot(app: BleepApp) {
+fun BleepRoot(app: BleepApp, registerLink: android.net.Uri? = null, consumeLink: () -> Unit = {}) {
     val session = remember { Session(Relay()) }
     var gate by remember { mutableStateOf(if (app.vault.exists()) "lock" else "setup") }
     var err by remember { mutableStateOf("") }
@@ -139,6 +156,20 @@ fun BleepRoot(app: BleepApp) {
     var lastTouch by remember { mutableStateOf(System.currentTimeMillis()) }
     val scope = rememberCoroutineScope()
     val ctx = androidx.compose.ui.platform.LocalContext.current
+    var verificationStatus by remember { mutableStateOf("") }
+    LaunchedEffect(registerLink) {
+        val token = registerLink?.getQueryParameter("confirm")?.takeIf { it.isNotBlank() }
+            ?: return@LaunchedEffect
+        verificationStatus = "Verifying email…"
+        try {
+            withContext(Dispatchers.IO) { Session(Relay("https://bleep.de5.net")).confirmAddress(token) }
+            verificationStatus = "Email verified. You can sign in to your Bleep account."
+        } catch (failure: Exception) {
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            verificationStatus = failure.message ?: "Could not verify this link. Reopen the email to retry."
+        }
+        consumeLink()
+    }
     fun persist() {
         if (pin.isNotEmpty() && session.ready) {
             app.live = session
@@ -234,12 +265,14 @@ fun BleepRoot(app: BleepApp) {
         }
         if (call.phase != "idle") CallSheet(call, { beginCall(it, call.media, true) }, { call.hangup() })
         if (call.error.isNotBlank() && call.phase == "idle") Text(call.error, color = Bad, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp))
+        if (verificationStatus.isNotBlank()) Text(verificationStatus, color = TextC, modifier = Modifier.padding(horizontal = 16.dp))
         when (gate) {
-            "setup" -> AccountPane(session, err) { p ->
+            "setup" -> AccountPane(session, err, registerLink?.getQueryParameter("reset")) { p ->
                 pin = p
                 app.live = session
                 app.livePin = p
                 app.vault.save(p, session.snapshot())
+                za.bleep.personal.store.Vault(ctx, pending = true).erase()
                 gate = "app"
                 err = ""
             }
@@ -282,7 +315,7 @@ fun BleepRoot(app: BleepApp) {
 }
 
 @Composable
-fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
+fun AccountPane(session: Session, errIn: String, incomingReset: String? = null, onOpen: (String) -> Unit) {
     var mode by remember { mutableStateOf("signin") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -291,30 +324,18 @@ fun AccountPane(session: Session, errIn: String, onOpen: (String) -> Unit) {
     var username by remember { mutableStateOf("") }
     var pin by remember { mutableStateOf("") }
     var resetToken by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("http://10.0.2.2:8090") }
+    var url by remember { mutableStateOf("https://bleep.de5.net") }
     var err by remember { mutableStateOf(errIn) }
     var notice by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var restoreAttempt by remember { mutableStateOf<Session.RestoreVerification?>(null) }
     var pendingLink by remember { mutableStateOf<Session.PendingLink?>(null) }
     val scope = rememberCoroutineScope()
-    val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
-    LaunchedEffect(activity?.intent?.data) {
-        val data = activity?.intent?.data ?: return@LaunchedEffect
-        val reset = data.getQueryParameter("reset")
-        val confirm = data.getQueryParameter("confirm")
-        if (!reset.isNullOrBlank()) {
-            resetToken = reset
+    LaunchedEffect(incomingReset) {
+        if (!incomingReset.isNullOrBlank()) {
+            resetToken = incomingReset
+            url = "https://bleep.de5.net"
             mode = "reset"
-        }
-        if (!confirm.isNullOrBlank()) {
-            try {
-                withContext(Dispatchers.IO) { session.confirmAddress(confirm) }
-                notice = "Address confirmed. Sign in to finish setting up your vault."
-                mode = "signin"
-            } catch (e: Exception) {
-                err = e.message ?: "confirm failed"
-            }
         }
     }
     restoreAttempt?.let { attempt ->
@@ -502,8 +523,10 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var showBackup by remember { mutableStateOf(false) }
+    var localVaultReady by remember(link) { mutableStateOf(false) }
     var passphrase by remember { mutableStateOf("") }
     val app = context.applicationContext as BleepApp
+    val pendingVault = remember(app) { za.bleep.personal.store.Vault(app, pending = true) }
     val openBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
             busy = true
@@ -521,7 +544,8 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
             }
         }
     }
-    LaunchedEffect(link) {
+    LaunchedEffect(link, localVaultReady) {
+        if (!localVaultReady) return@LaunchedEffect
         try {
             hasRecoveryKey = withContext(Dispatchers.IO) { runCatching { session.hasRecoveryKeyBackup(link) }.getOrDefault(false) }
             while (transfer == null) {
@@ -535,7 +559,39 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
         }
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(if (transfer == null) "Link this device" else "Set a vault PIN", color = TextC, fontSize = 26.sp)
+        if (!localVaultReady) {
+            Text("Set up this device’s vault", color = TextC, fontSize = 26.sp)
+            Text("Choose a local PIN. Link your existing vault to sync your chats and Bleep ID.", color = Mute)
+            Field("Vault PIN", pin, password = true) { pin = it }
+            TextButton(enabled = !busy && pin.length >= 4, onClick = {
+                busy = true
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            if (pendingVault.exists()) {
+                                val stored = runCatching { pendingVault.load(pin) }
+                                    .getOrElse { error("Enter the PIN you already set on this device.") }
+                                check(stored.getString("mailbox") == link.code.mailbox) { "This local vault was set up for a different account." }
+                            } else pendingVault.save(pin, JSONObject().put("mailbox", link.code.mailbox))
+                        }
+                        error = ""
+                        localVaultReady = true
+                    } catch (failure: Exception) {
+                        if (failure is kotlinx.coroutines.CancellationException) throw failure
+                        error = failure.message ?: "Could not set up the local vault."
+                    } finally { busy = false }
+                }
+            }) { Text("Link existing vault", color = Amber) }
+            if (error.isNotBlank()) Text(error, color = Bad)
+            TextButton(enabled = !busy, onClick = {
+                scope.launch {
+                    withContext(Dispatchers.IO) { runCatching { session.cancelLink(link) } }
+                    onCancel()
+                }
+            }) { Text("Back to sign in", color = Amber) }
+            return@Column
+        }
+        Text(if (transfer == null) "Link existing vault" else "Device approved", color = TextC, fontSize = 26.sp)
         if (transfer == null) {
             Text("On an unlocked Bleep device, go to You → Link a device.", color = Mute)
             Image(qr.asImageBitmap(), "Device pairing QR code", Modifier.size(220.dp))
@@ -571,7 +627,7 @@ private fun AndroidLinkPane(session: Session, link: Session.PendingLink, onOpen:
             }
         } else {
             Field("Vault PIN", pin, password = true) { pin = it }
-            AmberButton("Open chats") {
+            AmberButton(if (busy) "Linking and syncing…" else "Link and sync vault") {
                 val sealed = transfer ?: return@AmberButton
                 if (busy || pin.length < 4) {
                     if (!busy) error = "PIN should be 4 characters or more."
@@ -1378,7 +1434,7 @@ fun ChatsPane(session: Session, bump: () -> Unit, open: (Peer) -> Unit, openGrou
         )
         if (statusEditor) {
         Text(if (statusEditId == null) "New status" else "Edit status", color = TextC)
-        Field("Status text", statusText) { statusText = it }
+        EmojiField("Status text", statusText) { statusText = it }
         if (statusHits.isNotEmpty()) {
             statusHits.forEach { Text(it.reason, color = Amber, fontSize = 13.sp) }
             Row {
@@ -1882,6 +1938,12 @@ fun ThreadPane(
                             }
                         }
                         if (m.viewOnce && m.viewed && !m.fromMe) Text("Capture is still possible.", color = Mute, fontSize = 12.sp)
+                        if (directContact != null && !m.deleted && !m.viewOnce) EmojiPicker("React") { emoji ->
+                            scope.launch {
+                                withContext(Dispatchers.IO) { session.sendReact(directContact, m.id, emoji) }
+                                bump()
+                            }
+                        }
                     }
                     Box(Modifier.align(Alignment.End)) {
                         var expanded by remember(m.id) { mutableStateOf(false) }
@@ -1990,12 +2052,7 @@ fun ThreadPane(
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(
-                text, { text = it },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("Message") },
-                colors = fieldColors(),
-            )
+            EmojiField("Message", text, modifier = Modifier.weight(1f)) { text = it }
             Button(
                 onClick = {
                     if (safetyBlocked()) return@Button
@@ -2379,7 +2436,7 @@ fun ChannelsBlock(session: Session, bump: () -> Unit) {
             val p = posts.getJSONObject(i)
             Text(p.optString("name") + " " + p.optString("text"), color = TextC, fontSize = 13.sp)
         }
-        Field("Post", post) { post = it }
+        EmojiField("Post", post) { post = it }
         TextButton(enabled = post.isNotBlank(), onClick = {
             val id = open ?: return@TextButton
             scope.launch {

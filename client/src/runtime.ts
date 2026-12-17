@@ -224,6 +224,11 @@ export class Runtime {
     await this.enroll(identity, account.account_token, account.email, seed, pin, false, link.id, prekeys);
   }
 
+  async prepareUnlinkedVault(account: Awaited<ReturnType<Runtime["authenticateSignIn"]>>, pin: string) {
+    if (!account.mailbox_id) throw new Error("This account does not have an existing vault to link.");
+    await this.vault.prepareUnlinkedVault(pin, account.mailbox_id);
+  }
+
   async approveLink(code: string, pin: string) {
     const link = parseDeviceLink(code);
     const snap = this.snap;

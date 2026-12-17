@@ -100,12 +100,37 @@ export class Vault {
     return (await this.db.get("meta", "wrap")) != null;
   }
 
+  async prepareUnlinkedVault(pin: string, mailbox: string): Promise<void> {
+    if (pin.length < 4 || await this.hasVault()) throw new Error("Choose a PIN for this new device.");
+    const existing = (await this.db.get("meta", "unlinked")) as Wrap | undefined;
+    if (existing) {
+      const key = await derive(pin, b64d(existing.salt));
+      const draft = await decryptJson<{ mailbox: string }>(key, existing.iv, existing.ct)
+        .catch(() => { throw new Error("Enter the PIN you already set on this device."); });
+      if (draft.mailbox !== mailbox) throw new Error("This local vault was set up for a different account.");
+      return;
+    }
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const key = await derive(pin, salt);
+    const { iv, ct } = await encryptJson(key, { mailbox });
+    const tx = this.db.transaction("meta", "readwrite");
+    if (await tx.store.get("unlinked") || await tx.store.get("wrap")) {
+      await tx.done;
+      throw new Error("A vault was just created in another tab. Try again.");
+    }
+    await tx.store.put({ salt: b64e(salt), iv, ct, iters: PBKDF2_ITERS, v: 1 }, "unlinked");
+    await tx.done;
+  }
+
   async create(pin: string, snapshot: VaultSnapshot): Promise<void> {
     const salt = crypto.getRandomValues(new Uint8Array(16));
     this.key = await derive(pin, salt);
     const { iv, ct } = await encryptJson(this.key, serialize(snapshot));
     const wrap: Wrap = { salt: b64e(salt), iv, ct, iters: PBKDF2_ITERS, v: 1 };
-    await this.db.put("meta", wrap, "wrap");
+    const tx = this.db.transaction("meta", "readwrite");
+    await tx.store.put(wrap, "wrap");
+    await tx.store.delete("unlinked");
+    await tx.done;
   }
 
   async unlock(pin: string): Promise<VaultSnapshot> {

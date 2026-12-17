@@ -370,6 +370,12 @@ can provision broadcasts. Creator and operator moderation checks are
 account-scoped. Media ingest and worker callbacks are authenticated
 separately from mailbox credentials.
 
+The creator can update a web or Android broadcast with
+`PUT /v1/live/broadcasts/{id}/pause` and a JSON boolean `paused`. Watch
+metadata includes `paused` while the broadcast remains live, so chat and
+playback retain the same broadcast ID. The broadcasting client replaces the
+camera feed and silences the microphone during the pause.
+
 Live video, published replays, and broadcast chat are public content. The
 dedicated media host handles video and replay files. The relay only stores
 the control state, chat, follows, and reports for this feature.

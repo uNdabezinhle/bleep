@@ -19,6 +19,7 @@ import type { Message, Peer, Thread } from "../types";
 
 import { BleepLive } from "./BleepLive";
 import { BleepLogo } from "./BleepLogo";
+import { EmojiComposer, EmojiPicker } from "./EmojiPicker";
 import { Dialler } from "./Dialler";
 
 import { Communities } from "./Communities";
@@ -546,6 +547,7 @@ function RegisterFlow({
   const [username, setUsername] = useState("");
   const [pin, setPin] = useState("");
   const [signInAccount, setSignInAccount] = useState<Awaited<ReturnType<typeof rt.authenticateSignIn>> | null>(null);
+  const [localVaultReady, setLocalVaultReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [notice, setNotice] = useState("");
@@ -559,7 +561,24 @@ function RegisterFlow({
   }, [confirmToken]);
 
   if (signInAccount?.mailbox_id) {
-    return <RestoreDevice account={signInAccount} onDone={onDone} onCancel={() => setSignInAccount(null)} />;
+    const account = signInAccount;
+    const back = () => { setSignInAccount(null); setLocalVaultReady(false); setPin(""); setErr(""); };
+    if (localVaultReady) return <RestoreDevice account={account} pin={pin} onDone={onDone} onCancel={back} />;
+    return <div className="screen invite-screen"><form className="signin-panel card" onSubmit={async (event) => {
+      event.preventDefault();
+      if (busy || pin.length < 4) return;
+      setBusy(true); setErr("");
+      try { await rt.prepareUnlinkedVault(account, pin); setLocalVaultReady(true); }
+      catch (failure) { setErr((failure as Error).message); }
+      finally { setBusy(false); }
+    }}>
+      <h1>Set up this device’s vault</h1>
+      <p>Set a local PIN. Chats and your Bleep ID become available after you link your existing vault.</p>
+      <label>Vault PIN <input required type="password" minLength={4} value={pin} onChange={(event) => setPin(event.target.value)} /></label>
+      {err && <p role="alert" className="warn">{err}</p>}
+      <button className="primary" disabled={busy}>Link existing vault</button>
+      <button type="button" className="ghost" disabled={busy} onClick={back}>Back to sign in</button>
+    </form></div>;
   }
 
   return (
@@ -1078,7 +1097,7 @@ function ThreadView({
         {thread.kind === "dm" && peer && <LiveLocation thread={thread} />}
         </div>
         <div className="composer-entry">
-        <DraftTextarea
+        <EmojiComposer value={text} onChange={setText}><DraftTextarea
           rows={1}
           placeholder="Message"
           value={text}
@@ -1092,7 +1111,7 @@ function ThreadView({
               void send();
             }
           }}
-        />
+        /></EmojiComposer>
         <button className="iconbtn primary" aria-label="Send" onClick={() => void send()}><Icon d={ICON.send} /></button>
         </div>
         <div className="composer-tools">
@@ -1268,7 +1287,7 @@ function ChannelsPane() {
               return api.channelPosts(rt.token!, open);
             }).then((body) => setPosts((body as { posts: { id: string; name: string; text: string }[] }).posts ?? [])).catch((ex) => setErr((ex as Error).message));
           }}>
-            <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Post" aria-label="Post" />
+            <EmojiComposer value={text} onChange={setText}><input value={text} onChange={(e) => setText(e.target.value)} placeholder="Post" aria-label="Post" /></EmojiComposer>
             <button className="ghost" type="submit">Post</button>
           </form>
         </div>
@@ -1452,7 +1471,7 @@ function Bubble({
         {onPlan && <button className="ghost" onClick={onPlan}>Create plan</button>}
         <button className="iconbtn tiny" aria-label={msg.starred ? "Unstar" : "Star"} onClick={onStar}>{msg.starred ? "★" : "☆"}</button>
         <button className="iconbtn tiny" aria-label="Reply" onClick={onReply}>↩</button>
-        <button className="iconbtn tiny" aria-label="React" onClick={() => onReact("👍")}>👍</button>
+        <EmojiPicker label="React" onPick={onReact} />
         <button className="iconbtn tiny" aria-label="Delete for me" title="Delete for me" onClick={onDel}>×</button>
         {mine && (
           <button className="iconbtn tiny" aria-label="Delete for everyone" title="Delete for everyone — they may honour it. Not screenshot-proof." onClick={onDelAll}>
@@ -1680,7 +1699,7 @@ function StatusPane() {
       {err && <p className="warn" role="alert">{err}</p>}
       {composing && <section className="status-composer">
         <h3>{editing ? "Edit status" : "New status"}</h3>
-        <textarea value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Status" style={{ width: "100%", background: "var(--ink)", border: "1px solid var(--rule)", borderRadius: 8, padding: 8 }} />
+        <EmojiComposer value={text} onChange={setText}><textarea value={text} onChange={(e) => setText(e.target.value)} rows={3} placeholder="Status" style={{ width: "100%", background: "var(--ink)", border: "1px solid var(--rule)", borderRadius: 8, padding: 8 }} /></EmojiComposer>
         <label className="ghost" style={{ display: "inline-block", marginTop: 8 }}>
           Add photo, voice, or file
           <input
@@ -1947,8 +1966,9 @@ function SettingsPane({ slide, onSlide, onErased }: { slide: number; onSlide: (i
   );
 }
 
-function RestoreDevice({ account, onDone, onCancel }: {
+function RestoreDevice({ account, pin, onDone, onCancel }: {
   account: Awaited<ReturnType<typeof rt.authenticateSignIn>>;
+  pin: string;
   onDone: () => void;
   onCancel: () => void;
 }) {
@@ -1959,7 +1979,7 @@ function RestoreDevice({ account, onDone, onCancel }: {
   const [error, setError] = useState("");
   const restoreAccount = useMemo(() => ({ ...account, account_token: token || account.account_token }), [account, token]);
   if (!account.restore_otp_required || token) {
-    return <LinkDevice account={restoreAccount} onDone={onDone} onCancel={onCancel} />;
+    return <LinkDevice account={restoreAccount} initialPin={pin} onDone={onDone} onCancel={onCancel} />;
   }
   const perform = async (action: () => Promise<void>) => {
     setBusy(true); setError("");
@@ -1988,14 +2008,15 @@ function RestoreDevice({ account, onDone, onCancel }: {
   </form></div>;
 }
 
-function LinkDevice({ account, onDone, onCancel }: {
+function LinkDevice({ account, initialPin, onDone, onCancel }: {
   account: Awaited<ReturnType<typeof rt.authenticateSignIn>>;
+  initialPin: string;
   onDone: () => void;
   onCancel: () => void;
 }) {
   const [qr, setQr] = useState("");
   const [code, setCode] = useState("");
-  const [pin, setPin] = useState("");
+  const [pin, setPin] = useState(initialPin);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -2051,7 +2072,7 @@ function LinkDevice({ account, onDone, onCancel }: {
   return (
     <div className="screen invite-screen">
       <div className="signin-panel card">
-        <h1>{freshStart ? "Start fresh" : approved ? "Set a vault PIN" : "Use my existing mailbox"}</h1>
+        <h1>{freshStart ? "Start fresh" : approved ? "Device approved" : "Link existing vault"}</h1>
         {freshStart ? (
           <form onSubmit={async (e) => {
             e.preventDefault();
@@ -2097,7 +2118,7 @@ function LinkDevice({ account, onDone, onCancel }: {
             }
           }}>
             <label>Vault PIN <input type="password" value={pin} minLength={4} required onChange={(e) => setPin(e.target.value)} /></label>
-            <button className="primary" disabled={busy}>Open chats</button>
+            <button className="primary" disabled={busy}>{busy ? "Linking and syncing…" : "Link and sync vault"}</button>
           </form>
         ) : (
           <>

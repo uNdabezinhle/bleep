@@ -9,12 +9,16 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.MediaController
 import android.widget.VideoView
+import android.view.WindowManager
+import androidx.compose.foundation.background
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -26,13 +30,24 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.pedro.common.ConnectChecker
 import com.pedro.library.generic.GenericStream
 import com.pedro.library.util.sources.video.Camera2Source
+import com.pedro.library.util.sources.audio.MicrophoneSource
+import com.pedro.encoder.input.video.CameraHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -53,6 +68,53 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 private val categories = listOf("gaming", "music", "sports", "talk", "creative", "other")
+
+@Composable
+private fun LiveWindow(fullScreen: Boolean, content: @Composable () -> Unit) {
+    val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+    DisposableEffect(window, fullScreen) {
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val insets = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        if (fullScreen) insets?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose { if (fullScreen) insets?.show(WindowInsetsCompat.Type.systemBars()) }
+    }
+    Column(Modifier.fillMaxSize().background(androidx.compose.material3.MaterialTheme.colorScheme.surface)
+        .verticalScroll(rememberScrollState()).padding(12.dp)) { content() }
+}
+
+@Composable
+private fun liveMessages(session: Session, id: String?, enabled: Boolean): JSONArray {
+    var chat by remember(id) { mutableStateOf(JSONArray()) }
+    LaunchedEffect(id, enabled) {
+        if (id == null || !enabled) return@LaunchedEffect
+        while (true) {
+            val events = Channel<JSONArray>(Channel.CONFLATED)
+            val socket = session.liveChat(id, object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    runCatching { JSONObject(text).getJSONArray("items") }.getOrNull()?.let { events.trySend(it) }
+                }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { events.close() }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { events.close() }
+            })
+            try { for (messages in events) chat = messages }
+            finally { socket.close(1000, null); events.cancel() }
+            delay(2500)
+        }
+    }
+    return chat
+}
+
+@Composable
+private fun LiveChatOverlay(chat: JSONArray, modifier: Modifier) {
+    if (chat.length() == 0) return
+    Column(modifier.fillMaxWidth(.75f).background(Color.Black.copy(alpha = .78f)).padding(8.dp)) {
+        for (index in (chat.length() - 4).coerceAtLeast(0) until chat.length()) {
+            val entry = chat.getJSONObject(index)
+            Text("@${entry.getString("handle")}  ${entry.getString("text")}", color = Color.White,
+                maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        }
+    }
+}
 
 private fun liveIngestTrustManager(host: String): X509TrustManager {
     val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
@@ -79,6 +141,8 @@ fun BleepLivePane(session: Session) {
     var items by remember { mutableStateOf(JSONArray()) }
     var selected by remember { mutableStateOf<String?>(null) }
     var studio by remember { mutableStateOf(false) }
+    var studioLive by remember { mutableStateOf(false) }
+    var fullScreen by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
     var offset by remember { mutableIntStateOf(0) }
     var next by remember { mutableStateOf<Int?>(null) }
@@ -110,11 +174,32 @@ fun BleepLivePane(session: Session) {
         if (status?.optBoolean("can_broadcast") == true) TextButton(onClick = { studio = !studio }) {
             Text(if (studio) "Close studio" else "Creator studio")
         }
-        if (studio) AndroidLiveStudio(session) { selected = it }
+        if (studio) Dialog(onDismissRequest = { if (!studioLive) studio = false else fullScreen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            LiveWindow(studioLive && fullScreen) {
+                if (!studioLive) TextButton(onClick = { studio = false }) { Text("Close studio") }
+                if (studioLive) TextButton(onClick = { fullScreen = !fullScreen }) {
+                    Text(if (fullScreen) "Exit full screen" else "Full screen")
+                }
+                AndroidLiveStudio(session, fullScreen = studioLive && fullScreen, onCreated = {
+                    studioLive = true
+                    fullScreen = true
+                }, onEnded = { studioLive = false; generation++ })
+            }
+        }
         val id = selected
         if (id != null) {
             TextButton(onClick = { selected = null }) { Text("Browse broadcasts") }
-            key(id) { LiveWatch(session, id) }
+            if (fullScreen) Dialog(onDismissRequest = { fullScreen = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false)) {
+                LiveWindow(true) {
+                    TextButton(onClick = { fullScreen = false }) { Text("Exit full screen") }
+                    key(id) { LiveWatch(session, id, fullScreen = true) }
+                }
+            } else {
+                TextButton(onClick = { fullScreen = true }) { Text("Full screen") }
+                key(id) { LiveWatch(session, id) }
+            }
             return@Column
         }
         Row {
@@ -141,7 +226,7 @@ fun BleepLivePane(session: Session) {
                     }
                 }) { Text("Resolve") }
             } else {
-                TextButton(onClick = { selected = item.getString("id") }) { Text(item.getString("title")) }
+                TextButton(onClick = { selected = item.getString("id"); fullScreen = view != "replays" }) { Text(item.getString("title")) }
                 Text("@${item.getString("channel")} · ${item.getString("category")}")
             }
         }
@@ -165,12 +250,12 @@ private fun CategoryPicker(value: String, all: Boolean = false, choose: (String)
 }
 
 @Composable
-private fun LiveWatch(session: Session, id: String) {
+private fun LiveWatch(session: Session, id: String, fullScreen: Boolean = false) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val path = "/broadcasts/$id"
     var item by remember { mutableStateOf<JSONObject?>(null) }
-    var chat by remember { mutableStateOf(JSONArray()) }
+    var showChat by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf("") }
     var reportId by remember { mutableStateOf<String?>(null) }
     var reportReason by remember { mutableStateOf("") }
@@ -204,22 +289,7 @@ private fun LiveWatch(session: Session, id: String) {
     }
     val current = item
     val live = current?.optString("state") == "live"
-    LaunchedEffect(id, live) {
-        if (!live) return@LaunchedEffect
-        while (true) {
-            val events = Channel<JSONArray>(Channel.CONFLATED)
-            val socket = session.liveChat(id, object : WebSocketListener() {
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    runCatching { JSONObject(text).getJSONArray("items") }.getOrNull()?.let { events.trySend(it) }
-                }
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { events.close() }
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { events.close() }
-            })
-            try { for (messages in events) chat = messages }
-            finally { socket.close(1000, null); events.cancel() }
-            delay(2500)
-        }
-    }
+    val chat = liveMessages(session, id, live)
     if (error.isNotEmpty()) Text(error)
     if (notice.isNotEmpty()) Text(notice)
     if (current == null) return
@@ -229,6 +299,7 @@ private fun LiveWatch(session: Session, id: String) {
     if (url != null) key(url) {
         val player = remember { VideoView(context) }
         DisposableEffect(player) { onDispose { player.stopPlayback() } }
+        Box(Modifier.fillMaxWidth().height(if (fullScreen) (LocalConfiguration.current.screenHeightDp * .66f).dp else 220.dp)) {
         AndroidView(factory = {
             player.apply {
                 setMediaController(MediaController(context))
@@ -236,8 +307,13 @@ private fun LiveWatch(session: Session, id: String) {
                 setOnErrorListener { _, _, _ -> error = "Video could not be played."; true }
                 setVideoURI(Uri.parse(url))
             }
-        }, modifier = Modifier.fillMaxWidth().height(220.dp))
+        }, modifier = Modifier.fillMaxSize())
+        if (current.optBoolean("paused")) Text("Broadcast paused", color = Color.White,
+            modifier = Modifier.align(Alignment.Center).background(Color.Black).padding(10.dp))
+        if (live && showChat) LiveChatOverlay(chat, Modifier.align(Alignment.BottomStart))
+        }
     } else Text(if (current.optString("state") == "starting") "Waiting for video" else "Broadcast ended")
+    if (live) TextButton(onClick = { showChat = !showChat }) { Text(if (showChat) "Hide chat" else "Show chat") }
     if (!current.optBoolean("mine")) TextButton(enabled = !busy, onClick = {
         action("/follow", if (current.optBoolean("following")) "DELETE" else "PUT")
     }) { Text(if (current.optBoolean("following")) "Unfollow" else "Follow") }
@@ -269,7 +345,7 @@ private fun LiveWatch(session: Session, id: String) {
         }) { Text("Submit report") }
         TextButton(onClick = { reportId = null }) { Text("Cancel report") }
     }
-    if (live) {
+    if (live && showChat) {
         Text("Live chat")
         for (index in 0 until chat.length()) {
             val entry = chat.getJSONObject(index)
@@ -295,7 +371,7 @@ private fun LiveWatch(session: Session, id: String) {
                 }
             }
         }
-        Field("Message", message) { message = it.take(400) }
+        EmojiField("Message", message, 400) { message = it }
         TextButton(enabled = !busy && message.isNotBlank(), onClick = {
             action("/chat", "POST", JSONObject().put("text", message)) { message = "" }
         }) { Text("Send") }
@@ -303,7 +379,7 @@ private fun LiveWatch(session: Session, id: String) {
 }
 
 @Composable
-private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
+private fun AndroidLiveStudio(session: Session, fullScreen: Boolean, onCreated: (String) -> Unit, onEnded: () -> Unit) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var title by remember { mutableStateOf("") }
@@ -313,6 +389,10 @@ private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
     var cameraReady by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var active by remember { mutableStateOf<String?>(null) }
+    var paused by remember { mutableStateOf(false) }
+    var showChat by remember { mutableStateOf(true) }
+    var cameraFacing by remember { mutableStateOf(CameraHelper.Facing.BACK) }
+    var microphoneWasMuted by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current
     val encoder = remember {
@@ -326,6 +406,7 @@ private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
             override fun onAuthSuccess() = Unit
         })
     }
+    val chat = liveMessages(session, active, active != null)
     val cameraSource = encoder.videoSource as? Camera2Source
     val canFlipCamera = remember(context, cameraReady) {
         if (!cameraReady || cameraSource == null) false
@@ -355,17 +436,20 @@ private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
         onDispose { lifecycle.lifecycle.removeObserver(observer); encoder.release() }
     }
     Text("Creator studio")
-    Text("Your live video and chat are public.")
-    Field("Title", title) { title = it.take(120) }
-    CategoryPicker(category) { category = it }
-    Row { Checkbox(checked = record, onCheckedChange = { record = it }, enabled = active == null); Text("Record a private replay") }
+    if (active == null) {
+        Text("Your live video and chat are public.")
+        Field("Title", title) { title = it.take(120) }
+        CategoryPicker(category) { category = it }
+        Row { Checkbox(checked = record, onCheckedChange = { record = it }); Text("Record a private replay") }
+    }
     if (message.isNotEmpty()) Text(message)
     if (!preparing && active == null) TextButton(onClick = {
         val required = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         if (required.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) preparing = true
         else permission.launch(required)
     }) { Text("Preview camera and microphone") }
-    if (preparing) AndroidView(factory = {
+    if (preparing) Box(Modifier.fillMaxWidth().height(if (fullScreen) (LocalConfiguration.current.screenHeightDp * .70f).dp else 220.dp)) {
+        AndroidView(factory = {
         SurfaceView(context).apply {
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) = Unit
@@ -380,11 +464,46 @@ private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
                 override fun surfaceDestroyed(holder: SurfaceHolder) { stopCamera() }
             })
         }
-    }, modifier = Modifier.fillMaxWidth().height(220.dp))
-    if (cameraReady && canFlipCamera) TextButton(enabled = !busy, onClick = {
-        try { cameraSource?.switchCamera() }
+        }, modifier = Modifier.fillMaxSize())
+        if (active != null && showChat) LiveChatOverlay(chat, Modifier.align(Alignment.BottomStart))
+    }
+    if (cameraReady && canFlipCamera && !paused) TextButton(enabled = !busy, onClick = {
+        try { cameraSource?.switchCamera(); cameraSource?.let { cameraFacing = it.getCameraFacing() } }
         catch (_: Exception) { message = "Could not switch cameras." }
     }) { Text("Flip camera") }
+    val runningId = active
+    if (runningId != null) {
+        TextButton(onClick = { showChat = !showChat }) { Text(if (showChat) "Hide chat" else "Show chat") }
+        TextButton(enabled = !busy && encoder.isStreaming, onClick = {
+            busy = true
+            scope.launch {
+                val microphone = encoder.audioSource as? MicrophoneSource
+                try {
+                    if (paused) {
+                        withContext(Dispatchers.IO) { session.live("/broadcasts/$runningId/pause", "PUT", JSONObject().put("paused", false)) }
+                        val camera = Camera2Source(context)
+                        if (cameraFacing == CameraHelper.Facing.FRONT) camera.switchCamera()
+                        encoder.changeVideoSource(camera)
+                        if (!microphoneWasMuted) microphone?.unMute()
+                        paused = false
+                        message = "Broadcast resumed."
+                    } else {
+                        checkNotNull(microphone)
+                        microphoneWasMuted = microphone.isMuted()
+                        microphone.mute()
+                        encoder.changeVideoSource(LiveHoldingSource())
+                        paused = true
+                        withContext(Dispatchers.IO) { session.live("/broadcasts/$runningId/pause", "PUT", JSONObject().put("paused", true)) }
+                        message = "Broadcast paused."
+                    }
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    if (!paused) stopCamera()
+                    message = if (paused) "Could not update the room. Your feed remains paused." else "Could not pause safely. The camera was stopped."
+                } finally { busy = false }
+            }
+        }) { Text(if (paused) "Resume broadcast" else "Pause broadcast") }
+    }
     if (active == null) {
         TextButton(enabled = !busy && cameraReady && title.trim().length >= 3, onClick = {
             busy = true
@@ -418,7 +537,16 @@ private fun AndroidLiveStudio(session: Session, onCreated: (String) -> Unit) {
         stopCamera()
         busy = true
         scope.launch {
-            try { withContext(Dispatchers.IO) { session.live("/broadcasts/$id/end", "POST") }; active = null }
+            try {
+                withContext(Dispatchers.IO) { session.live("/broadcasts/$id/end", "POST") }
+                if (paused) {
+                    encoder.changeVideoSource(Camera2Source(context))
+                    (encoder.audioSource as? MicrophoneSource)?.unMute()
+                }
+                active = null
+                paused = false
+                onEnded()
+            }
             catch (failure: Exception) { if (failure is CancellationException) throw failure; message = "Could not confirm the end. Retry when connected." }
             finally { busy = false }
         }

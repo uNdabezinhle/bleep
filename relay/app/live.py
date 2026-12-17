@@ -101,7 +101,7 @@ def render(row, handle, user=None):
         playback = f"{origin}/watch/{row.id}/{preview_token(row.id)}/replay.mp4"
     return {"id": row.id, "channel": handle, "title": row.title, "category": row.category,
             "state": row.state, "replay": row.replay, "mine": mine, "can_moderate": moderator(user, row.channel_id),
-            "playback": playback}
+            "playback": playback, "paused": row.state == "live" and row.paused}
 
 
 class BroadcastIn(BaseModel):
@@ -243,6 +243,25 @@ async def end(id: str, request: Request, session: AsyncSession = Depends(get_ses
         await finish(session, row)
         await session.commit()
     return {"ended": True}
+
+
+class PauseIn(BaseModel):
+    paused: bool
+
+
+@router.put("/broadcasts/{id}/pause")
+async def pause(id: str, body: PauseIn, request: Request, session: AsyncSession = Depends(get_session), _=Depends(require_region)):
+    enabled()
+    user = await actor(request, session)
+    await write_lock(session)
+    row = await session.get(LiveBroadcast, id)
+    if not row or row.channel_id != user.account_id:
+        raise HTTPException(404, "Broadcast unavailable")
+    if row.state not in ACTIVE or row.source == "obs":
+        raise HTTPException(409, "This broadcast cannot be paused here")
+    row.paused = body.paused
+    await session.commit()
+    return {"paused": row.paused}
 
 
 @router.put("/broadcasts/{id}/follow")

@@ -69,6 +69,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 def _add_account_id(sync_conn) -> None:
     insp = inspect(sync_conn)
+    if "live_broadcasts" in insp.get_table_names():
+        if "paused" not in {column["name"] for column in insp.get_columns("live_broadcasts")}:
+            sync_conn.execute(text("ALTER TABLE live_broadcasts ADD COLUMN paused BOOLEAN NOT NULL DEFAULT FALSE"))
     if "mailboxes" not in insp.get_table_names():
         return
     cols = {c["name"] for c in insp.get_columns("mailboxes")}

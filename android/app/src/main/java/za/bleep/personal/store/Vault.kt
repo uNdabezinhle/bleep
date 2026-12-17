@@ -11,8 +11,8 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-class Vault(ctx: Context) {
-    private val file = File(ctx.filesDir, "vault.enc")
+class Vault(ctx: Context, pending: Boolean = false) {
+    private val file = File(ctx.filesDir, if (pending) "unlinked-vault.enc" else "vault.enc")
     fun exists(): Boolean = file.exists()
 
     @Synchronized
@@ -28,7 +28,15 @@ class Vault(ctx: Context) {
             .put("salt", b64(salt))
             .put("iv", b64(iv))
             .put("ct", b64(ct))
-        file.writeText(wrap.toString())
+        val atomic = android.util.AtomicFile(file)
+        val output = atomic.startWrite()
+        try {
+            output.write(wrap.toString().toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(output)
+        } catch (failure: Exception) {
+            atomic.failWrite(output)
+            throw failure
+        }
     }
 
     @Synchronized
